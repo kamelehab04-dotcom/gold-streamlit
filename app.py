@@ -1,5 +1,5 @@
 # ============================================================
-# BLACK PYRAMID v2010.6 — FULL ANALYSIS + SMC SEQUENCE BACKTEST
+# BLACK PYRAMID v2013.0 — SMC VISUAL SETUP ENGINE
 # Institutional Analysis Terminal
 # ============================================================
 
@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2012.1+PREMIUM-RESPONSIVE-ATR"
+APP_VERSION = "v2013.0+SMC-VISUAL-SETUP"
 
 
 
@@ -4695,6 +4695,75 @@ if _changed:
 # ═══════════════════════════════════════════════
 # SELECTED PAIR ANALYSIS
 # ═══════════════════════════════════════════════
+
+
+def render_smc_visual_setup(df, setup=None, pair_name=""):
+    """Interactive SMC map: candles, sweeps, MSS/CHoCH, FVG, OB, BSL/SSL."""
+    if df is None or len(df) < 10:
+        st.info("لا توجد شموع كافية لرسم خريطة SMC.")
+        return
+    d = df.tail(140).copy()
+    fig = go.Figure()
+    fig.add_trace(go.Candlestick(x=d.index, open=d["open"], high=d["high"],
+                                 low=d["low"], close=d["close"], name="Price"))
+    # Event markers based on existing engine-detected fields
+    markers = [
+        ("liquidity_sweep_bearish", "Sweep High", "triangle-down", "#F5D547", "high"),
+        ("liquidity_sweep_bullish", "Sweep Low", "triangle-up", "#4D8EFF", "low"),
+        ("mss_bearish", "MSS / CHoCH ↓", "x", "#FF6677", "high"),
+        ("mss_bullish", "MSS / CHoCH ↑", "x", "#53D6A2", "low"),
+        ("bos_bearish", "BOS ↓", "diamond", "#E98591", "high"),
+        ("bos_bullish", "BOS ↑", "diamond", "#65D6AA", "low"),
+    ]
+    for col,label,symbol,color,ycol in markers:
+        if col in d.columns:
+            ev=d[d[col].fillna(False).astype(bool)]
+            if not ev.empty:
+                fig.add_trace(go.Scatter(x=ev.index,y=ev[ycol],mode="markers+text",
+                    marker=dict(symbol=symbol,size=10,color=color),
+                    text=[label]*len(ev),textposition="top center",
+                    name=label,hovertemplate=label+"<br>%{x}<br>%{y}<extra></extra>"))
+    # Show recent OB and FVG zones from calculated feature columns, not guessed levels
+    for col,lo_col,hi_col,color,label in [
+        ("order_block_bearish","ob_low","ob_high","rgba(220,55,75,0.22)","Bearish OB"),
+        ("order_block_bullish","ob_low","ob_high","rgba(40,170,120,0.20)","Bullish OB"),
+        ("fvg_bearish","fvg_bear_low","fvg_bear_high","rgba(210,70,80,0.16)","Bearish FVG"),
+        ("fvg_bullish","fvg_bull_low","fvg_bull_high","rgba(50,130,230,0.16)","Bullish FVG")]:
+        if col in d and lo_col in d and hi_col in d:
+            inds=d.index[d[col].fillna(False).astype(bool)].tolist()[-3:]
+            for ix in inds:
+                lo=safe_float(d.loc[ix,lo_col],np.nan); hi=safe_float(d.loc[ix,hi_col],np.nan)
+                if np.isfinite(lo) and np.isfinite(hi) and hi>lo:
+                    fig.add_shape(type="rect",x0=ix,x1=d.index[-1],y0=lo,y1=hi,
+                                  fillcolor=color,line=dict(width=1,color=color.replace("0.22","0.7").replace("0.20","0.7").replace("0.16","0.65")))
+                    fig.add_annotation(x=ix,y=hi,text=label,showarrow=False,font=dict(size=9,color="#ddd"))
+    # Latest liquidity levels, with only feature-derived values
+    for col,label,color in [("bsl","BSL","#E3C64A"),("ssl","SSL","#4F8CFF")]:
+        if col in d:
+            v=d[col].dropna()
+            if len(v):
+                level=float(v.iloc[-1])
+                fig.add_hline(y=level,line_dash="dot",line_color=color,
+                              annotation_text=f"{label} {level:.5f}",annotation_position="right")
+    # Current setup's FVG zone and candidate target
+    setup=setup or {}
+    zl=safe_float(setup.get("zone_low"),np.nan); zh=safe_float(setup.get("zone_high"),np.nan)
+    if np.isfinite(zl) and np.isfinite(zh) and zh>zl:
+        fig.add_shape(type="rect",x0=d.index[0],x1=d.index[-1],y0=zl,y1=zh,
+                      fillcolor="rgba(220,170,45,0.18)",line=dict(color="#D5AF37",dash="dash"))
+        fig.add_annotation(x=d.index[-1],y=zh,text="SETUP FVG",showarrow=False,font=dict(color="#D5AF37"))
+    tgt=safe_float(setup.get("target"),np.nan)
+    if np.isfinite(tgt):
+        fig.add_hline(y=tgt,line_dash="dash",line_color="#77A6FF",
+                      annotation_text=f"Liquidity Target {tgt:.5f}")
+    fig.update_layout(title=f"{pair_name} · SMC VISUAL SETUP MAP",template="plotly_dark",
+        height=610,margin=dict(l=10,r=70,t=45,b=20),xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h",y=-0.1),uirevision=f"smc-{pair_name}")
+    fig.update_xaxes(showgrid=False); fig.update_yaxes(showgrid=True,gridcolor="rgba(120,120,120,0.12)")
+    st.plotly_chart(fig,use_container_width=True,config={"displaylogo":False,"scrollZoom":True})
+    st.caption("العلامات والمناطق مرسومة من أعمدة محرك SMC المحسوبة. الـOB/FVG مناطق محتملة وليست توصية دخول؛ الرسم لا يضمن الحركة المستقبلية.")
+
+
 st.markdown('<div id="bp-pair" class="bp-anchor"></div>', unsafe_allow_html=True)
 st.markdown('<div id="bp-market" class="bp-anchor"></div><div class="section-title">📊 تحليل الزوج المختار <span>Single Pair Analysis</span></div>',
             unsafe_allow_html=True)
@@ -4718,7 +4787,7 @@ if st.button(f"🔎 تحليل {_selected} فقط", key="btn_analyze_selected", 
                 "pair":_selected, "symbol":_sel_symbol, "result":_result,
                 "source":_source, "data_time":str(_sdf.index[-1]),
                 "analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-                "price":_spot, "change":_chg}
+                "price":_spot, "change":_chg, "raw_df":_sdf}
         else:
             st.session_state.selected_pair_analysis = {
                 "pair":_selected, "error":"تعذر جلب 50 شمعة أو أكثر من مصادر البيانات.",
@@ -4789,6 +4858,12 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
         if _setup.get("zone_low") is not None and _setup.get("zone_high") is not None:
             st.caption(f"FVG Zone: {_setup.get('zone_low')} – {_setup.get('zone_high')} · Target liquidity: {_setup.get('target','—')}")
         st.caption("تنبيه: محرك النماذج في هذه المرحلة تشخيصي؛ لا يفرض دخولًا ولا يستبدل بوابات التنفيذ وإدارة المخاطر.")
+
+        st.markdown("### 🗺️ SMC Visual Setup Map — خريطة النموذج على الشارت")
+        _chart_df = _ar.get("df")
+        if _chart_df is None:
+            _chart_df = _pair_analysis.get("raw_df")
+        render_smc_visual_setup(_chart_df, _setup, _selected)
 
         st.markdown("### 🧪 اختبار تاريخي لنموذج SMC")
         st.caption("يختبر تسلسل النموذج على بيانات 4 ساعات؛ الدخول عند افتتاح الشمعة التالية لتقليل الانحياز المستقبلي.")
