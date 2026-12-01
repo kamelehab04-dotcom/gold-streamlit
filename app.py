@@ -1,5 +1,5 @@
 # ============================================================
-# BLACK PYRAMID v2013.0 — SMC VISUAL SETUP ENGINE
+# BLACK PYRAMID v2014.0 — SMC VISUAL SETUP + ENTRY CHECKLIST ENGINE
 # Institutional Analysis Terminal
 # ============================================================
 
@@ -1995,6 +1995,91 @@ def price_action_engine(df):
     return out
 
 
+
+def entry_checklist_engine(df, direction, pa=None, smc_setup=None, mtf_bias="NEUTRAL", weekly_bias="NEUTRAL"):
+    """Strict, explainable entry checklist: trend, momentum, pullback, trigger.
+    Returns a diagnostic checklist; callers may use passed status as an execution gate.
+    Pullback zones are proxies (EMA/VWAP/FVG/OB), not institutional certainty.
+    """
+    out={"direction":direction,"checks":{},"passed":False,"pass_count":0,"total":4,
+         "status":"INSUFFICIENT_DATA","reasons":[],"pullback_zone":None,"trigger_type":None}
+    if df is None or len(df)<5 or direction not in ("BUY","SELL"):
+        return out
+    x=df.iloc[-1]; prev=df.iloc[-2]; pa=pa or {}; smc_setup=smc_setup or {}
+    close=safe_float(x.get("close"),np.nan); atr=safe_float(x.get("atr"),np.nan)
+    ema20=safe_float(x.get("ema20"),np.nan); ema50=safe_float(x.get("ema50"),np.nan); ema200=safe_float(x.get("ema200"),np.nan)
+    rsi=safe_float(x.get("rsi"),50); macd=safe_float(x.get("macd"),np.nan); macds=safe_float(x.get("macd_signal"),np.nan)
+    if not np.isfinite(close) or not np.isfinite(atr) or atr<=0:
+        return out
+    # 1) Trend: local EMA structure/price plus at least one HTF alignment where available.
+    if direction=="BUY":
+        local=(np.isfinite(ema20) and np.isfinite(ema50) and ema20>=ema50 and close>=ema50) or (np.isfinite(ema50) and close>ema50 and (mtf_bias=="BULLISH" or weekly_bias=="BULLISH"))
+        htf=(mtf_bias in ("BULLISH","NEUTRAL") and weekly_bias in ("BULLISH","NEUTRAL"))
+    else:
+        local=(np.isfinite(ema20) and np.isfinite(ema50) and ema20<=ema50 and close<=ema50) or (np.isfinite(ema50) and close<ema50 and (mtf_bias=="BEARISH" or weekly_bias=="BEARISH"))
+        htf=(mtf_bias in ("BEARISH","NEUTRAL") and weekly_bias in ("BEARISH","NEUTRAL"))
+    trend_ok=bool(local and htf)
+    out["checks"]["trend"]={"pass":trend_ok,"label":"Trend Alignment","detail":f"EMA alignment / HTF: {'متوافق' if trend_ok else 'غير متوافق'}"}
+    # 2) Momentum: RSI directional mid-zone and MACD alignment (when available).
+    if direction=="BUY":
+        rsi_ok=42<=rsi<=72; macd_ok=(not np.isfinite(macd) or not np.isfinite(macds) or macd>=macds)
+    else:
+        rsi_ok=28<=rsi<=58; macd_ok=(not np.isfinite(macd) or not np.isfinite(macds) or macd<=macds)
+    momentum_ok=bool(rsi_ok and macd_ok)
+    out["checks"]["momentum"]={"pass":momentum_ok,"label":"Momentum","detail":f"RSI={rsi:.1f}; MACD {'aligned' if macd_ok else 'against'}"}
+    # 3) Pullback: proximity to dynamic/SMC zones within 0.35 ATR.
+    candidates=[]
+    for name,key in (("EMA20","ema20"),("EMA50","ema50"),("VWAP","vwap")):
+        val=safe_float(x.get(key),np.nan)
+        if np.isfinite(val): candidates.append((name,val,abs(close-val)/atr))
+    # Latest direction-specific FVG and OB zones from recent feature history.
+    f_lo,f_hi,f_flag=("fvg_bull_low","fvg_bull_high","fvg_bullish") if direction=="BUY" else ("fvg_bear_low","fvg_bear_high","fvg_bearish")
+    if all(k in df.columns for k in (f_lo,f_hi,f_flag)):
+        zhist=df.tail(40)
+        valid=zhist[zhist[f_flag].fillna(False).astype(bool)]
+        if len(valid):
+            row=valid.iloc[-1]; lo=safe_float(row.get(f_lo),np.nan); hi=safe_float(row.get(f_hi),np.nan)
+            if np.isfinite(lo) and np.isfinite(hi) and hi>lo:
+                dist=0.0 if lo<=close<=hi else min(abs(close-lo),abs(close-hi))/atr
+                candidates.append(("FVG",(lo+hi)/2,dist))
+    ob_flag="order_block_bullish" if direction=="BUY" else "order_block_bearish"
+    if all(k in df.columns for k in (ob_flag,"ob_low","ob_high")):
+        valid=df.tail(40)[df.tail(40)[ob_flag].fillna(False).astype(bool)]
+        if len(valid):
+            row=valid.iloc[-1]; lo=safe_float(row.get("ob_low"),np.nan); hi=safe_float(row.get("ob_high"),np.nan)
+            if np.isfinite(lo) and np.isfinite(hi) and hi>lo:
+                dist=0.0 if lo<=close<=hi else min(abs(close-lo),abs(close-hi))/atr
+                candidates.append(("OB",(lo+hi)/2,dist))
+    # Also use SMC setup zone midpoint if available.
+    zlo=safe_float(smc_setup.get("zone_low"),np.nan); zhi=safe_float(smc_setup.get("zone_high"),np.nan)
+    if np.isfinite(zlo) and np.isfinite(zhi) and zhi>=zlo:
+        mid=(zlo+zhi)/2; dist=0 if zlo<=close<=zhi else min(abs(close-zlo),abs(close-zhi))/atr
+        candidates.append(("SMC_ZONE",mid,dist))
+    nearest=min(candidates,key=lambda q:q[2]) if candidates else None
+    pullback_ok=bool(nearest and nearest[2]<=0.35)
+    out["pullback_zone"]={"name":nearest[0],"price":nearest[1],"distance_atr":round(nearest[2],3)} if nearest else None
+    out["checks"]["pullback"]={"pass":pullback_ok,"label":"Pullback to Zone","detail":(f"قريب من {nearest[0]} ({nearest[2]:.2f} ATR)" if nearest else "لا توجد منطقة رجوع معروفة/صالحة")}
+    # 4) Trigger: directional PA pattern or close breaks previous candle extreme, with minimum body.
+    o=safe_float(x.get("open"),np.nan); ph=safe_float(prev.get("high"),np.nan); pl=safe_float(prev.get("low"),np.nan)
+    body=abs(close-o) if np.isfinite(o) else 0
+    pa_dir=pa.get("direction","NEUTRAL")
+    pats=[str(v).upper() for v in pa.get("patterns",[])]
+    if direction=="BUY":
+        break_trigger=np.isfinite(ph) and close>ph; pa_trigger=pa_dir=="BUY" or any("BULLISH" in v or v=="HAMMER" for v in pats)
+        candle_ok=np.isfinite(o) and close>o and body>=0.25*atr
+    else:
+        break_trigger=np.isfinite(pl) and close<pl; pa_trigger=pa_dir=="SELL" or any("BEARISH" in v or v=="SHOOTING_STAR" for v in pats)
+        candle_ok=np.isfinite(o) and close<o and body>=0.25*atr
+    trigger_ok=bool(candle_ok and (break_trigger or pa_trigger))
+    trigger_type="Previous-bar break" if break_trigger and candle_ok else ("Price Action confirmation" if pa_trigger and candle_ok else None)
+    out["trigger_type"]=trigger_type
+    out["checks"]["trigger"]={"pass":trigger_ok,"label":"Entry Trigger","detail":trigger_type or "لا يوجد Trigger اتجاهي مؤكد"}
+    passed=[v["pass"] for v in out["checks"].values()]
+    out["pass_count"]=sum(passed); out["passed"]=all(passed)
+    out["status"]="CHECKLIST_PASS" if out["passed"] else "WAIT_CHECKLIST"
+    out["reasons"]=[v["detail"] for v in out["checks"].values() if not v["pass"]]
+    return out
+
 def unified_intelligence_engine(base_buy, base_sell, pa, smc_setup):
     """Blend legacy score with independent PA and sequential SMC evidence."""
     state_weights={"ENTRY_CONFIRMED":100,"WAITING_FOR_CONFIRMATION":72,
@@ -3370,6 +3455,9 @@ def generate_signal(df, current_price, pair_name, symbol,
                 sp.append(("شمعة ضد", PENALTY_WEAK_CANDLE))
     if mc and signal in ("BUY","SELL"): sp.append(("MSS Conflict", 8))
     cand = signal if signal in ("BUY","SELL") else ("BUY" if buy > sell else "SELL")
+    entry_checklist = entry_checklist_engine(df, cand, pa_result, smc_setup, mtf, wk)
+    if signal in ("BUY","SELL") and not entry_checklist.get("passed",False):
+        signal = "WAIT"; conf = 0.0
     lv = calculate_ict_sl_tp(df, cand, current_price, profile)
     rok, rmsg = validate_levels(cand, lv, profile) if lv else (False, "")
     if signal in ("BUY","SELL") and not rok: signal = "WAIT"; conf = 0
@@ -3378,7 +3466,11 @@ def generate_signal(df, current_price, pair_name, symbol,
     flt = {}; flt["MSS Conflict"] = {"pass": not mc,
         "msg": "MSS معاكس" if mc else "MSS متوافق"}
     ap = True; br_ = ""
-    efn = ["HTF Zone","LTF Trigger","Session","Volatility",
+    flt["Entry Checklist"] = {"pass": entry_checklist.get("passed",False),
+        "msg": ("4/4 شروط الدخول مكتملة" if entry_checklist.get("passed") else "ناقص: " + "؛ ".join(entry_checklist.get("reasons",[])))}
+    if signal in ("BUY","SELL") and not entry_checklist.get("passed",False):
+        ap = False; br_ = "Entry Checklist: " + "؛ ".join(entry_checklist.get("reasons",[]))
+    efn = ["HTF Zone", "LTF Trigger", "Session", "Volatility",
            "Kill Zone","OTE","Displacement","News Window"]
     if skip_external_filters:
         for n in efn: flt[n] = {"pass": True, "msg": "Backtest"}
@@ -3453,14 +3545,14 @@ def generate_signal(df, current_price, pair_name, symbol,
 
 
     if skip_external_filters:
-        if signal == "WAIT": es, er = "WAIT", "Signal WAIT"
+        if signal == "WAIT": es, er = "WAIT", (br_ if "Entry Checklist" in br_ else "Signal WAIT")
         elif not ap: es, er = "BLOCKED", f"Hard Gate: {br_}"
         elif tg in ("A+","A","B"): es, er = "EXECUTE", f"{tg} PASS (backtest)"
         elif tg == "C": es, er = "WATCH", "C مراقبة"
         else: es, er = "WAIT", "لا اجتياز"
     else:
         if signal == "WAIT":
-            es, er = "WAIT", "Signal WAIT"
+            es, er = "WAIT", (br_ if "Entry Checklist" in br_ else "Signal WAIT")
         elif not ap:
             es, er = "BLOCKED", f"Hard Gate: {br_}"
         elif news_block:
@@ -3491,6 +3583,7 @@ def generate_signal(df, current_price, pair_name, symbol,
     return {"signal": signal, "confidence": conf, "raw_confidence": rc, "smc_setup": smc_setup,
             "analysis_audit": analysis_audit,
             "analysis_completeness": analysis_audit["completeness"],
+            "entry_checklist": entry_checklist,
             "smc_quality_score": analysis_audit["smc_quality"],
             "smc_quality_reasons": analysis_audit["smc_quality_reasons"],
             "mtf_available_count": analysis_audit["mtf_available"],
@@ -4825,6 +4918,24 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
             if _conflicts: st.warning("تعارضات: " + " | ".join(_conflicts))
             else: st.success("لا يوجد تعارض رئيسي مكتشف من محرك الدمج.")
             if _ui.get("pa_evidence"): st.write("أدلة Price Action: " + " · ".join(_ui.get("pa_evidence",[])))
+        _ec = _ar.get("entry_checklist", {}) or {}
+        with st.expander("🎯 Entry Checklist — Trend / Momentum / Pullback / Trigger", expanded=True):
+            _checks = _ec.get("checks", {}) or {}
+            _check_cols = st.columns(2)
+            for _i, _key in enumerate(("trend", "momentum", "pullback", "trigger")):
+                _item = _checks.get(_key, {})
+                _passed = bool(_item.get("pass", False))
+                with _check_cols[_i % 2]:
+                    st.markdown(f"**{'✅' if _passed else '⏳'} {_item.get('label', _key)}**")
+                    st.caption(_item.get("detail", "غير متاح"))
+            st.metric("Checklist", f"{_ec.get('pass_count',0)}/4", delta="PASS" if _ec.get("passed") else "WAIT — شروط ناقصة")
+            if _ec.get("pullback_zone"):
+                _pz = _ec["pullback_zone"]
+                st.caption(f"منطقة الرجوع الأقرب: {_pz.get('name')} · السعر {fmt_price(_pz.get('price'),_selected)} · المسافة {_pz.get('distance_atr')} ATR")
+            if _ec.get("passed"):
+                st.success("اكتملت شروط الدخول الأربعة. هذا لا يلغي فلاتر المخاطر أو التنفيذ الأخرى.")
+            else:
+                st.warning("الدخول محجوب حتى اكتمال الشروط: " + " | ".join(_ec.get("reasons", [])))
         _meta1,_meta2,_meta3 = st.columns(3)
         _meta1.caption(f"🕒 وقت التحليل: {_pair_analysis['analysis_time']}")
         _meta2.caption(f"📡 المصدر: {_pair_analysis['source']}")
