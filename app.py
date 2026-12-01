@@ -1705,6 +1705,35 @@ def htf_zone_filter(symbol, direction, profile_key):
 
 
 
+def evaluate_htf_discount_exception(direction, htf_pass, htf_msg, htf_zone, smc_setup, entry_checklist, levels, level_valid):
+    """Allow a tightly controlled SMC exception to HTF premium/discount context.
+    Discount is a context warning, not an automatic block, only for fully
+    confirmed same-direction SMC setups with valid risk and >=1.8R TP2.
+    """
+    result = {"allowed": bool(htf_pass), "exception": False, "status": "PASS" if htf_pass else "BLOCK", "message": htf_msg}
+    if htf_pass or not (direction == "SELL" and htf_zone == "DISCOUNT"):
+        return result
+    smc = smc_setup or {}; checklist = entry_checklist or {}
+    same_direction = smc.get("direction") == direction
+    fully_confirmed = (smc.get("state") == "ENTRY_CONFIRMED" and
+        all(bool(smc.get(k)) for k in ("sweep", "displacement", "fvg", "mitigation", "rejection")))
+    checklist_ok = bool(checklist.get("passed", False))
+    rr2 = safe_float((levels or {}).get("risk_reward_2"), 0.0)
+    risk_ok = bool(level_valid and levels and rr2 >= 1.80)
+    if same_direction and fully_confirmed and checklist_ok and risk_ok:
+        result.update(allowed=True, exception=True, status="EXCEPTION_PASS",
+            message=(f"⚠️ SELL داخل HTF Discount — استثناء مشروط: SMC مكتمل + Checklist PASS + TP2 RR 1:{rr2:.2f}"))
+    else:
+        missing=[]
+        if not same_direction: missing.append("اتجاه SMC غير متوافق")
+        if not fully_confirmed: missing.append("نموذج SMC غير مكتمل")
+        if not checklist_ok: missing.append("Entry Checklist غير مكتمل")
+        if not risk_ok: missing.append("المخاطر غير صالحة أو RR TP2 أقل من 1.80")
+        result.update(status="WAIT_EXCEPTION", message="SELL في HTF Discount — WAIT: " + "؛ ".join(missing))
+    return result
+
+
+
 @st.cache_data(ttl=180, show_spinner=False)
 def ltf_entry_trigger(symbol, direction, profile_key):
     try:
@@ -3477,8 +3506,13 @@ def generate_signal(df, current_price, pair_name, symbol,
         ntb = False
     else:
         ho, hm, hz = htf_zone_filter(symbol, cand, profile_key)
-        flt["HTF Zone"] = {"pass": ho, "msg": hm, "zone": hz}
+        htf_decision = evaluate_htf_discount_exception(cand, ho, hm, hz, smc_setup, entry_checklist, lv, rok)
+        ho = htf_decision["allowed"]
+        hm = htf_decision["message"]
+        flt["HTF Zone"] = {"pass": ho, "msg": hm, "zone": hz,
+                            "exception": htf_decision["exception"], "status": htf_decision["status"]}
         if not ho: ap = False; br_ = hm
+        elif htf_decision["exception"]: sp.append(("HTF Discount Exception", 4))
         lo_, lm = ltf_entry_trigger(symbol, cand, profile_key)
         flt["LTF Trigger"] = {"pass": lo_, "msg": lm}
         if not lo_: sp.append(("LTF", 6))
@@ -4919,6 +4953,7 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
             else: st.success("لا يوجد تعارض رئيسي مكتشف من محرك الدمج.")
             if _ui.get("pa_evidence"): st.write("أدلة Price Action: " + " · ".join(_ui.get("pa_evidence",[])))
         _ec = _ar.get("entry_checklist", {}) or {}
+        _htf_gate = (_ar.get("filters", {}) or {}).get("HTF Zone", {}) or {}
         with st.expander("🎯 Entry Checklist — Trend / Momentum / Pullback / Trigger", expanded=True):
             _checks = _ec.get("checks", {}) or {}
             _check_cols = st.columns(2)
