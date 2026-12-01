@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2013.0+SMC-VISUAL-SETUP"
+APP_VERSION = "v2016.0+REJECTION-DIAGNOSTICS"
 
 
 
@@ -4953,7 +4953,7 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
             else: st.success("لا يوجد تعارض رئيسي مكتشف من محرك الدمج.")
             if _ui.get("pa_evidence"): st.write("أدلة Price Action: " + " · ".join(_ui.get("pa_evidence",[])))
         _ec = _ar.get("entry_checklist", {}) or {}
-        _htf_gate = (_ar.get("filters", {}) or {}).get("HTF Zone", {}) or {}
+        _htf_gate = (_ar.get("filter_results", {}) or _ar.get("filters", {}) or {}).get("HTF Zone", {}) or {}
         with st.expander("🎯 Entry Checklist — Trend / Momentum / Pullback / Trigger", expanded=True):
             _checks = _ec.get("checks", {}) or {}
             _check_cols = st.columns(2)
@@ -4971,6 +4971,52 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
                 st.success("اكتملت شروط الدخول الأربعة. هذا لا يلغي فلاتر المخاطر أو التنفيذ الأخرى.")
             else:
                 st.warning("الدخول محجوب حتى اكتمال الشروط: " + " | ".join(_ec.get("reasons", [])))
+        # V2016: explicit gate diagnostics + rejection snapshot log
+        _smc_diag = _ar.get("smc_setup", {}) or {}
+        _lv_diag = _ar.get("levels", {}) or {}
+        _htf_zone_diag = _htf_gate.get("zone", "UNKNOWN")
+        _rr1_diag = safe_float(_lv_diag.get("risk_reward_1"), 0.0)
+        _rr2_diag = safe_float(_lv_diag.get("risk_reward_2"), 0.0)
+        _rr3_diag = safe_float(_lv_diag.get("risk_reward_3"), 0.0)
+        with st.expander("🔎 V2016 — تشخيص بوابة الرفض + RR + سجل الإشارات المرفوضة", expanded=(_sig == "WAIT")):
+            _dcols = st.columns(4)
+            _dcols[0].metric("HTF Zone", str(_htf_zone_diag))
+            _dcols[1].metric("SMC Direction", str(_smc_diag.get("direction", "—")))
+            _dcols[2].metric("SMC State", str(_smc_diag.get("state", "—")))
+            _dcols[3].metric("Checklist", "PASS" if _ec.get("passed") else "WAIT")
+            _smc_keys = ("sweep", "displacement", "fvg", "mitigation", "rejection")
+            _smc_cols = st.columns(5)
+            for _j, _k in enumerate(_smc_keys):
+                _smc_cols[_j].metric(_k.upper(), "✅" if bool(_smc_diag.get(_k)) else "❌")
+            _rrcols = st.columns(3)
+            _rrcols[0].metric("RR TP1", f"1:{_rr1_diag:.2f}" if _rr1_diag else "N/A")
+            _rrcols[1].metric("RR TP2 (Gate)", f"1:{_rr2_diag:.2f}" if _rr2_diag else "N/A")
+            _rrcols[2].metric("RR TP3", f"1:{_rr3_diag:.2f}" if _rr3_diag else "N/A")
+            st.caption(f"Entry: {_lv_diag.get('entry', '—')} | SL: {_lv_diag.get('stop_loss', '—')} | TP2: {_lv_diag.get('target2', '—')} | Levels valid: {bool(_ar.get('levels') is not None)}")
+            _htf_msg_diag = _htf_gate.get("msg", _ar.get("filter_block_reason", ""))
+            if _sig == "WAIT" or not _htf_gate.get("pass", True):
+                st.warning("سبب الرفض/الانتظار: " + str(_htf_msg_diag or _ar.get("block_reason", "غير محدد")))
+                if not _smc_diag: st.info("تفاصيل SMC غير متاحة ضمن نتيجة التحليل الحالية.")
+            # Snapshot logging (deduplicated per pair, candle timestamp, and gate message)
+            if _sig == "WAIT" or not _htf_gate.get("pass", True):
+                if "bp_rejected_snapshots" not in st.session_state: st.session_state.bp_rejected_snapshots = []
+                _snap_key = f"{_selected}|{_pair_analysis.get('data_time')}|{_htf_msg_diag}|{_smc_diag.get('state')}"
+                _existing_keys = {x.get("key") for x in st.session_state.bp_rejected_snapshots}
+                if _snap_key not in _existing_keys:
+                    st.session_state.bp_rejected_snapshots.append({
+                        "key": _snap_key, "time": _pair_analysis.get("analysis_time"), "pair": _selected,
+                        "signal": _sig, "price": _pair_analysis.get("price"), "reason": _htf_msg_diag or _ar.get("block_reason", "WAIT"),
+                        "htf_zone": _htf_zone_diag, "smc_direction": _smc_diag.get("direction"), "smc_state": _smc_diag.get("state"),
+                        "sweep": bool(_smc_diag.get("sweep")), "displacement": bool(_smc_diag.get("displacement")),
+                        "fvg": bool(_smc_diag.get("fvg")), "mitigation": bool(_smc_diag.get("mitigation")),
+                        "rejection": bool(_smc_diag.get("rejection")), "checklist_pass": bool(_ec.get("passed")),
+                        "rr_tp1": _rr1_diag, "rr_tp2": _rr2_diag, "rr_tp3": _rr3_diag})
+                st.caption(f"إجمالي اللقطات المسجلة في الجلسة: {len(st.session_state.bp_rejected_snapshots)} — التسجيل لا يتتبع نتيجة السعر المستقبلية بعد.")
+                if st.session_state.bp_rejected_snapshots:
+                    _tracker_df = pd.DataFrame(st.session_state.bp_rejected_snapshots)
+                    st.dataframe(_tracker_df.drop(columns=["key"], errors="ignore"), use_container_width=True, hide_index=True)
+                    st.download_button("⬇️ تنزيل سجل الإشارات المرفوضة CSV", _tracker_df.drop(columns=["key"], errors="ignore").to_csv(index=False).encode("utf-8-sig"), file_name="BLACK_PYRAMID_rejected_signals.csv", mime="text/csv")
+
         _meta1,_meta2,_meta3 = st.columns(3)
         _meta1.caption(f"🕒 وقت التحليل: {_pair_analysis['analysis_time']}")
         _meta2.caption(f"📡 المصدر: {_pair_analysis['source']}")
