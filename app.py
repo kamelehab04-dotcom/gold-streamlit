@@ -76,13 +76,25 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.9+SCHOOL-STRUCTURAL-STOP-LOSS"
+APP_VERSION = "v2019.0+300-POINT-OPPORTUNITY-ENGINE"
 
 
 
 
 MODE = "relaxed"
 MAX_STRONG_TRADES = 3
+
+# Fixed target measured in broker-style points (not conventional pip terminology).
+# Example: most 5-digit FX quotes use 0.00001, so 300 points = 0.00300.
+BASE_TARGET_POINTS = 300
+TARGET_POINT_SIZE = {
+    "forex": 0.00001,
+    "jpy": 0.001,
+    "gold": 0.01,
+    "silver": 0.001,
+    "dxy": 0.001,
+    "crypto": 0.1,
+}
 
 
 
@@ -3989,6 +4001,26 @@ def generate_signal(df, current_price, pair_name, symbol,
 
 
 
+def target_point_size(pair_name, price=None):
+    """Return one platform point for the instrument's quoted precision."""
+    name = str(pair_name or "").upper()
+    if "GOLD" in name or "XAU" in name:
+        return TARGET_POINT_SIZE["gold"]
+    if "SILVER" in name or "XAG" in name:
+        return TARGET_POINT_SIZE["silver"]
+    if "DXY" in name or "DOLLAR INDEX" in name:
+        return TARGET_POINT_SIZE["dxy"]
+    if any(x in name for x in ("BTC", "BITCOIN", "ETH", "ETHEREUM")):
+        return TARGET_POINT_SIZE["crypto"]
+    if "JPY" in name:
+        return TARGET_POINT_SIZE["jpy"]
+    return TARGET_POINT_SIZE["forex"]
+
+
+def fixed_target_distance(pair_name, points=BASE_TARGET_POINTS, price=None):
+    return float(points) * target_point_size(pair_name, price)
+
+
 def calculate_school_structural_levels(df, direction, entry, atr, school, evidence=None, base_levels=None):
     """Build a school-aware structural stop, then re-anchor targets to the resulting risk."""
     if df is None or len(df) < 10 or direction not in ("BUY", "SELL"):
@@ -4091,33 +4123,35 @@ def calculate_school_structural_levels(df, direction, entry, atr, school, eviden
         return None
 
     old = base_levels or {}
-    def target_or_r(name, rr, beyond):
-        candidate = safe_float(old.get(name), np.nan)
-        if np.isfinite(candidate):
-            candidate_rr = (candidate-entry)*sign/risk
-            if candidate_rr >= rr and (candidate-entry)*sign > 0 and (not np.isfinite(beyond) or (candidate-beyond)*sign > 0):
-                return candidate
-        return entry + sign * risk * rr
-    t1 = target_or_r("target1", 0.80, np.nan)
-    t2 = target_or_r("target2", 1.30, t1)
-    t3 = target_or_r("target3", 1.90, t2)
+    # TP1 is anchored to the requested 300 broker points. TP2/TP3 extend
+    # the move only when the risk structure allows it; they are not arbitrary
+    # pip labels and are recalculated after the structural stop is finalized.
+    target_distance = fixed_target_distance("", BASE_TARGET_POINTS, entry)
+    # Pair-specific precision is injected by the caller below when available.
+    target_distance = safe_float(old.get("fixed_target_distance"), target_distance)
+    t1 = entry + sign * target_distance
+    t2 = entry + sign * max(target_distance * 1.50, risk * 1.30)
+    t3 = entry + sign * max(target_distance * 2.00, risk * 1.90)
     rr1 = (t1-entry)*sign/risk
     rr2 = (t2-entry)*sign/risk
     rr3 = (t3-entry)*sign/risk
     return {
         "entry": entry, "stop_loss": sl, "target1": t1, "target2": t2, "target3": t3,
         "risk": risk, "risk_reward_1": rr1, "risk_reward_2": rr2, "risk_reward_3": rr3,
-        "sources": {"sl": f"{source} + {buffer/atr:.2f} ATR buffer", "tp1": "Structural level or 0.8R",
-                    "tp2": "Structural level or 1.3R", "tp3": "Structural level or 1.9R"},
+        "sources": {"sl": f"{source} + {buffer/atr:.2f} ATR buffer", "tp1": f"Fixed {BASE_TARGET_POINTS} broker points",
+                    "tp2": "Extended target: max(1.5 × TP1 distance, 1.3R)",
+                    "tp3": "Extended target: max(2 × TP1 distance, 1.9R)"},
+        "target_points": BASE_TARGET_POINTS, "target_distance": target_distance,
         "sl_level_price": structural, "sl_method": "SCHOOL_SPECIFIC_STRUCTURAL"
     }
 
 
-def independent_opportunity_engine(df, current_price, pair_name, symbol=None):
+def independent_opportunity_engine(df, current_price, pair_name, symbol=None, mtf_details=None):
     """Independent setup generators. A valid setup from one school is not vetoed by another school.
     Returns candidates with their own direction, entry, structural SL and three targets.
     """
     out = {"candidates": [], "primary": None, "diagnostics": {"schools_checked": [], "rejections": []}}
+    mtf_details = mtf_details or {}
     if df is None or len(df) < 60 or not np.isfinite(safe_float(current_price, np.nan)):
         out["diagnostics"]["rejections"].append("بيانات غير كافية: يلزم 60 شمعة على الأقل")
         return out
@@ -4139,6 +4173,9 @@ def independent_opportunity_engine(df, current_price, pair_name, symbol=None):
             base_levels = calculate_ict_sl_tp(xdf, direction, price, profile_for(pair_name))
         except Exception:
             base_levels = None
+        if base_levels is None:
+            base_levels = {}
+        base_levels["fixed_target_distance"] = fixed_target_distance(pair_name, BASE_TARGET_POINTS, price)
         # Each school places its stop beyond its own invalidation structure.
         try:
             levels = calculate_school_structural_levels(
@@ -4153,13 +4190,31 @@ def independent_opportunity_engine(df, current_price, pair_name, symbol=None):
         if not valid:
             out["diagnostics"]["rejections"].append(f"{school}: {why}")
             return
+        # 1H creates the setup; 15M and 5M provide independent confirmation context.
+        # Missing lower-timeframe data is reported, not fabricated or silently treated as aligned.
+        def tf_match(tf_name):
+            item = mtf_details.get(tf_name, {}) if isinstance(mtf_details, dict) else {}
+            if not item.get("available"):
+                return "UNAVAILABLE"
+            bias = str(item.get("bias", "NEUTRAL")).upper()
+            wanted = "BULLISH" if direction == "BUY" else "BEARISH"
+            return "ALIGNED" if bias == wanted else "CONFLICT" if bias in ("BULLISH", "BEARISH") else "NEUTRAL"
+        m15 = tf_match("15M")
+        m5 = tf_match("5M")
+        if m15 == "ALIGNED": confidence += 3.0
+        elif m15 == "CONFLICT": confidence -= 7.0
+        if m5 == "ALIGNED": confidence += 2.0
+        elif m5 == "CONFLICT": confidence -= 4.0
         confidence = float(clamp(confidence, 50, 95))
         candidate = {"school":school, "direction":direction, "confidence":round(confidence,1),
                      "reason":reason, "evidence":list(evidence or []), "levels":levels,
                      "entry":price, "stop_loss":levels["stop_loss"],
                      "target1":levels["target1"], "target2":levels["target2"],
                      "target3":levels["target3"], "risk_reward_2":levels.get("risk_reward_2",0),
-                     "status":"SIGNAL_READY"}
+                     "target_points":BASE_TARGET_POINTS,
+                     "target_distance":fixed_target_distance(pair_name, BASE_TARGET_POINTS, price),
+                     "confirmation_15m":m15, "entry_timing_5m":m5,
+                     "status":"SIGNAL_READY" if m15 != "CONFLICT" and m5 != "CONFLICT" else "CONFIRMATION_CONFLICT"}
         out["candidates"].append(candidate)
 
     # 1) SMC: its own completed sequence is sufficient; no PA/indicator consensus required.
@@ -4260,9 +4315,10 @@ def independent_opportunity_engine(df, current_price, pair_name, symbol=None):
         out["diagnostics"]["rejections"].append(f"Indicators: {exc}")
 
     # Deduplicate same school/direction and prioritize strongest complete setup.
-    out["candidates"].sort(key=lambda c: (c["confidence"], c["risk_reward_2"]), reverse=True)
-    if out["candidates"]:
-        out["primary"] = out["candidates"][0]
+    out["candidates"].sort(key=lambda c: (c.get("status") == "SIGNAL_READY", c["confidence"], c["risk_reward_2"]), reverse=True)
+    ready_candidates = [c for c in out["candidates"] if c.get("status") == "SIGNAL_READY"]
+    if ready_candidates:
+        out["primary"] = ready_candidates[0]
     return out
 
 
@@ -4454,7 +4510,7 @@ def backtest_smc_sequence(symbol, pair_name, period="1y", interval="4h",
 @st.cache_data(ttl=600, show_spinner=False)
 def quick_backtest(symbol, pair_name, lookback=200, run_mc=True):
     try:
-        dff = get_historical_data(symbol, "1y", "4h")
+        dff = get_historical_data(symbol, "1y", "1h")
         if dff is None or len(dff) < lookback + 50: return None
         prof = profile_for(pair_name)
         try:
@@ -4546,10 +4602,10 @@ def get_all_signals_parallel():
     def one(pn, sym):
         try:
             p, _ = get_spot_price(sym)
-            d = get_historical_data(sym, "6mo", "4h")
+            d = get_historical_data(sym, "6mo", "1h")
             if p is None or d is None: return None
             r = generate_signal(d, p, pn, sym, skip_external_filters=False)
-            independent = independent_opportunity_engine(r.get("df", d), p, pn, sym)
+            independent = independent_opportunity_engine(r.get("df", d), p, pn, sym, r.get("mtf_details"))
             primary = independent.get("primary")
             if primary:
                 # Independent setup path wins for discovery; consensus engine remains visible as context.
@@ -4787,13 +4843,13 @@ def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
         if not sym:
             continue
         price, _ = get_spot_price(sym)
-        data = get_historical_data(sym, "6mo", "4h")
+        data = get_historical_data(sym, "6mo", "1h")
         if price is None or data is None:
             continue
         try:
             result = generate_signal(data, price, pair, sym,
                                      skip_external_filters=False)
-            independent = independent_opportunity_engine(result.get("df", data), price, pair, sym)
+            independent = independent_opportunity_engine(result.get("df", data), price, pair, sym, result.get("mtf_details"))
             primary = independent.get("primary")
             if primary:
                 result["signal"] = primary["direction"]
@@ -5099,13 +5155,13 @@ def test_api_and_data_sources():
 def fetch_analysis_data_with_source(symbol, pair_name):
     """يرجع بيانات التحليل مع اسم المصدر الفعلي وأحدث توقيت للشمعة."""
     for candidate in YF_SYMBOL_ALTERNATIVES.get(symbol, [symbol]):
-        df = get_yfinance(candidate, "6mo", "4h")
+        df = get_yfinance(candidate, "6mo", "1h")
         if df is not None and len(df) >= 50:
             return df, f"Yahoo Finance ({candidate})"
-    df = get_yfinance(sanitize_yf_symbol(symbol), "6mo", "4h")
+    df = get_yfinance(sanitize_yf_symbol(symbol), "6mo", "1h")
     if df is not None and len(df) >= 50:
         return df, f"Yahoo Finance ({sanitize_yf_symbol(symbol)})"
-    df = get_twelve_data(symbol, "4h", 500)
+    df = get_twelve_data(symbol, "1h", 500)
     if df is not None and len(df) >= 50:
         return df, "Twelve Data"
     return None, "لم يتم العثور على مصدر بيانات صالح"
@@ -5586,7 +5642,7 @@ if st.button(f"🔎 تحليل {_selected} فقط", key="btn_analyze_selected", 
                 _spot = float(_sdf["close"].iloc[-1])
             _result = generate_signal(_sdf, _spot, _selected, _sel_symbol,
                                       skip_external_filters=False)
-            _independent = independent_opportunity_engine(_result.get("df", _sdf), _spot, _selected, _sel_symbol)
+            _independent = independent_opportunity_engine(_result.get("df", _sdf), _spot, _selected, _sel_symbol, _result.get("mtf_details"))
             _primary = _independent.get("primary")
             if _primary:
                 _pl = _primary["levels"]
@@ -5954,7 +6010,7 @@ if _str_res:
                 {_summ_icon} {_summ_text}
             </span>
             <div style="color:#8b95a8; font-size:0.82rem; margin-top:6px;">
-                بوابة الجودة: ثقة وتأكيد ≥ {MIN_EMIT_CONFIDENCE:.0f}% · Execution=EXECUTE · Analysis Coverage ≥ {MIN_ANALYSIS_COMPLETENESS:.0f}%
+                هدف أساسي 300 نقطة سعرية · بوابة الجودة: ثقة وتأكيد ≥ {MIN_EMIT_CONFIDENCE:.0f}% · Execution=EXECUTE · Analysis Coverage ≥ {MIN_ANALYSIS_COMPLETENESS:.0f}%
             </div>
         </div>
         """, unsafe_allow_html=True)
