@@ -3622,6 +3622,24 @@ def generate_signal(df, current_price, pair_name, symbol,
                           ccy_strength=ccs, rate_diff=rd, risk=rk, bonds=bd)
     pa_result = price_action_engine(df)
     smc_setup = smc_setup_engine(df, lookback=40)
+    # Reversal opportunity path: a confirmed local rejection can trade against HTF
+    # bias without requiring the entire five-stage SMC sequence to be complete.
+    _pa_dir = pa_result.get("direction", "NEUTRAL")
+    _pa_patterns = {str(v).upper() for v in pa_result.get("patterns", [])}
+    _reversal_patterns = {"BULLISH_ENGULFING", "BEARISH_ENGULFING",
+                          "BULLISH_PIN_BAR", "BEARISH_PIN_BAR",
+                          "HAMMER", "SHOOTING_STAR"}
+    _reversal_smc_support = (
+        smc_setup.get("direction") == _pa_dir and
+        (bool(smc_setup.get("sweep")) or bool(smc_setup.get("displacement")))
+    )
+    _reversal_pa_support = (
+        _pa_dir in ("BUY", "SELL") and
+        pa_result.get("candle_quality", 0) >= 55 and
+        bool(_pa_patterns & _reversal_patterns)
+    )
+    reversal_opportunity = bool(_reversal_pa_support and
+                               (_reversal_smc_support or pa_result.get("confidence", 0) >= 40))
     unified = unified_intelligence_engine(sc["buy"], sc["sell"], pa_result, smc_setup)
     if sent is None: sent = estimate_retail_sentiment(df, profile)
 
@@ -3683,18 +3701,33 @@ def generate_signal(df, current_price, pair_name, symbol,
     cand = signal if signal in ("BUY","SELL") else ("BUY" if buy > sell else "SELL")
     mtf_guard_pass, mtf_guard_message = mtf_directional_guard(
         cand, mtfd, smc_setup=smc_setup, pa_result=pa_result)
+    if reversal_opportunity and pa_result.get("direction") == cand:
+        mtf_guard_pass = True
+        mtf_guard_message = "REVERSAL OPPORTUNITY: تأكيد برايس أكشن واضح؛ السماح بفرصة عكس اتجاه الفريمات العليا بحجم مخاطرة منضبط"
     if signal in ("BUY", "SELL") and not mtf_guard_pass:
         signal = "WAIT"
         conf = 0.0
         br_ = mtf_guard_message
     entry_checklist = entry_checklist_engine(df, cand, pa_result, smc_setup, mtf, wk)
-    if signal in ("BUY","SELL") and not entry_checklist.get("passed",False):
+    if signal in ("BUY","SELL") and not entry_checklist.get("passed",False) and not (
+        reversal_opportunity and pa_result.get("direction") == cand
+    ):
         signal = "WAIT"; conf = 0.0
+    elif reversal_opportunity and pa_result.get("direction") == cand:
+        entry_checklist["reversal_exception"] = True
+        entry_checklist["reasons"] = list(entry_checklist.get("reasons", [])) + [
+            "استثناء ارتداد: شمعة انعكاس مؤكدة مدعومة بسياق SMC/قوة برايس أكشن"
+        ]
     lv = calculate_ict_sl_tp(df, cand, current_price, profile)
     rok, rmsg = validate_levels(cand, lv, profile) if lv else (False, "")
     if signal in ("BUY","SELL") and not rok: signal = "WAIT"; conf = 0
     pil = sc["pillars"]; wc = weighted_confluence(pil, cand)
     co, cs, cr, cbl = confirmation_gate(df, cand, pil, sc["regime"], mtf, mtfc, profile, wk)
+    if reversal_opportunity and pa_result.get("direction") == cand:
+        co = True
+        cs = max(cs, 65.0)
+        cr = list(cr) + ["Reversal path: شمعة انعكاس مؤكدة + برايس أكشن/SMC"]
+        cbl = [x for x in cbl if x not in ("MTF ضد الاتجاه", "Regime غير متوافق", "Weekly ضد الاتجاه")]
     flt = {}
     flt["MTF Directional Guard"] = {"pass": mtf_guard_pass, "msg": mtf_guard_message}
     flt["MSS Conflict"] = {"pass": not mc,
@@ -3702,7 +3735,9 @@ def generate_signal(df, current_price, pair_name, symbol,
     ap = True; br_ = ""
     flt["Entry Checklist"] = {"pass": entry_checklist.get("passed",False),
         "msg": ("4/4 شروط الدخول مكتملة" if entry_checklist.get("passed") else "ناقص: " + "؛ ".join(entry_checklist.get("reasons",[])))}
-    if signal in ("BUY","SELL") and not entry_checklist.get("passed",False):
+    if signal in ("BUY","SELL") and not entry_checklist.get("passed",False) and not (
+        reversal_opportunity and pa_result.get("direction") == cand
+    ):
         ap = False; br_ = "Entry Checklist: " + "؛ ".join(entry_checklist.get("reasons",[]))
     efn = ["HTF Zone", "LTF Trigger", "Session", "Volatility",
            "Kill Zone","OTE","Displacement","News Window"]
@@ -3713,6 +3748,9 @@ def generate_signal(df, current_price, pair_name, symbol,
         ho, hm, hz, htf_level_meta = htf_zone_filter(symbol, cand, profile_key)
         location_plan = build_location_execution_plan(symbol, cand, hz, htf_level_meta, profile_key)
         htf_decision = evaluate_htf_discount_exception(cand, ho, hm, hz, smc_setup, entry_checklist, lv, rok)
+        if reversal_opportunity and pa_result.get("direction") == cand and hz in ("NEAR_SUPPORT", "NEAR_RESISTANCE", "PREMIUM", "DISCOUNT"):
+            htf_decision.update(allowed=True, exception=True, status="REVERSAL_LOCATION_PASS",
+                message=f"فرصة ارتداد {cand}: تأكيد برايس أكشن عند منطقة HTF؛ لا يتم رفضها لمجرد قرب الدعم/المقاومة أو Premium/Discount")
         ho = htf_decision["allowed"]
         hm = htf_decision["message"]
         flt["HTF Zone"] = {"pass": ho, "msg": hm, "zone": hz,
@@ -3722,6 +3760,8 @@ def generate_signal(df, current_price, pair_name, symbol,
         if not ho: ap = False; br_ = hm
         elif htf_decision["exception"]: sp.append(("HTF Discount Exception", 4))
         lo_, lm = ltf_entry_trigger(symbol, cand, profile_key)
+        if reversal_opportunity and pa_result.get("direction") == cand:
+            lo_, lm = True, "تم اعتماد شمعة ارتداد مؤكدة على إطار التحليل مع دعم SMC/PA"
         flt["LTF Trigger"] = {"pass": lo_, "msg": lm}
         if not lo_:
             ap = False
@@ -3838,7 +3878,8 @@ def generate_signal(df, current_price, pair_name, symbol,
         diagnostic_reasons.append(f"SMC اتجاه {_smc_dir} غير مؤكد/مخالف للاتجاه المرشح {cand} — {_smc_state}")
     return {"signal": signal, "confidence": conf, "raw_confidence": rc, "smc_setup": smc_setup,
             "diagnostic_reasons": diagnostic_reasons,
-            "smc_direction_interpretation": ("COUNTER_TREND_OBSERVATION" if _smc_dir in ("BUY","SELL") and _smc_dir != cand and _smc_state != "ENTRY_CONFIRMED" else "ALIGNED_OR_NEUTRAL"),
+            "smc_direction_interpretation": ("REVERSAL_OPPORTUNITY" if reversal_opportunity and pa_result.get("direction") == cand else ("COUNTER_TREND_OBSERVATION" if _smc_dir in ("BUY","SELL") and _smc_dir != cand and _smc_state != "ENTRY_CONFIRMED" else "ALIGNED_OR_NEUTRAL")),
+            "reversal_opportunity": reversal_opportunity,
             "analysis_audit": analysis_audit,
             "analysis_completeness": analysis_audit["completeness"],
             "entry_checklist": entry_checklist,
