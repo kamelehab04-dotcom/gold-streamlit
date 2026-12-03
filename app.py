@@ -1,5 +1,5 @@
 # ============================================================
-# BLACK PYRAMID v2018.5 — UNIFIED REVERSAL / CONTINUATION / BREAKOUT EXECUTION
+# BLACK PYRAMID v2018.7 — INDEPENDENT SETUP ENGINES / MULTI-SCHOOL SIGNAL SCANNER
 # Institutional Analysis Terminal
 # ============================================================
 
@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.6+OPPORTUNITY-SCANNER-BALANCED"
+APP_VERSION = "v2018.7+INDEPENDENT-SETUP-ENGINES"
 
 
 
@@ -3912,10 +3912,8 @@ def generate_signal(df, current_price, pair_name, symbol,
             er = "UNIFIED EXECUTION GATE: " + _why
     candidate_confidence = ec
     candidate_direction = cand
-    if es != "EXECUTE" and signal in ("BUY", "SELL"):
-        signal = "WAIT"
-        tg = "WAIT"
-        ec = 0.0
+    # Preserve BUY/SELL as an analytical candidate when a shared gate blocks execution.
+    # execution_status remains the authoritative execution state; this is not an order.
     conf = ec
     adv = ", ".join(f"{n}({p})" for n,p in sp) or "None"
     analysis_audit = build_full_analysis_audit(
@@ -3988,6 +3986,179 @@ def generate_signal(df, current_price, pair_name, symbol,
 
 
 
+
+
+
+def independent_opportunity_engine(df, current_price, pair_name, symbol=None):
+    """Independent setup generators. A valid setup from one school is not vetoed by another school.
+    Returns candidates with their own direction, entry, structural SL and three targets.
+    """
+    out = {"candidates": [], "primary": None, "diagnostics": {"schools_checked": [], "rejections": []}}
+    if df is None or len(df) < 60 or not np.isfinite(safe_float(current_price, np.nan)):
+        out["diagnostics"]["rejections"].append("بيانات غير كافية: يلزم 60 شمعة على الأقل")
+        return out
+    xdf = df.copy()
+    if not {"atr", "ema20", "ema50", "ema200", "rsi"}.issubset(xdf.columns):
+        xdf = build_features(xdf, profile_for(pair_name))
+    last = xdf.iloc[-1]
+    price = safe_float(current_price, safe_float(last.get("close"), np.nan))
+    atr = safe_float(last.get("atr"), np.nan)
+    if not np.isfinite(price) or not np.isfinite(atr) or atr <= 0:
+        out["diagnostics"]["rejections"].append("ATR/السعر غير صالح")
+        return out
+
+    def add_candidate(school, direction, confidence, reason, evidence=None):
+        if direction not in ("BUY", "SELL"):
+            return
+        levels = None
+        try:
+            levels = calculate_ict_sl_tp(xdf, direction, price, profile_for(pair_name))
+        except Exception:
+            levels = None
+        # Structural fallback: stop behind the latest local swing, with ATR buffer.
+        def structural_levels():
+            tail = xdf.tail(12)
+            if direction == "BUY":
+                structural = safe_float(tail["low"].min(), price - atr)
+                sl_ = min(structural - 0.15*atr, price - 0.65*atr)
+            else:
+                structural = safe_float(tail["high"].max(), price + atr)
+                sl_ = max(structural + 0.15*atr, price + 0.65*atr)
+            risk_ = abs(price-sl_)
+            if risk_ <= 0 or risk_ > 4.0*atr:
+                return None
+            sign_ = 1 if direction == "BUY" else -1
+            return {"entry":price, "stop_loss":sl_, "target1":price+sign_*risk_,
+                    "target2":price+sign_*1.8*risk_, "target3":price+sign_*2.6*risk_,
+                    "risk":risk_, "risk_reward_1":1.0, "risk_reward_2":1.8,
+                    "risk_reward_3":2.6, "sources":{"sl":"Structural swing + 0.15 ATR",
+                    "tp1":"1R","tp2":"1.8R","tp3":"2.6R"}}
+        if not levels:
+            levels = structural_levels()
+        try:
+            valid, why = validate_levels(direction, levels, profile_for(pair_name)) if levels else (False, "لا توجد مستويات")
+        except Exception:
+            valid, why = False, "تعذر التحقق من المستويات"
+        if not valid:
+            levels = structural_levels()
+            try:
+                valid, why = validate_levels(direction, levels, profile_for(pair_name)) if levels else (False, "وقف هيكلي غير مناسب")
+            except Exception:
+                valid, why = False, "تعذر التحقق من المستويات الهيكلية"
+        if not valid:
+            out["diagnostics"]["rejections"].append(f"{school}: {why}")
+            return
+        confidence = float(clamp(confidence, 50, 95))
+        candidate = {"school":school, "direction":direction, "confidence":round(confidence,1),
+                     "reason":reason, "evidence":list(evidence or []), "levels":levels,
+                     "entry":price, "stop_loss":levels["stop_loss"],
+                     "target1":levels["target1"], "target2":levels["target2"],
+                     "target3":levels["target3"], "risk_reward_2":levels.get("risk_reward_2",0),
+                     "status":"SIGNAL_READY"}
+        out["candidates"].append(candidate)
+
+    # 1) SMC: its own completed sequence is sufficient; no PA/indicator consensus required.
+    out["diagnostics"]["schools_checked"].append("SMC")
+    try:
+        smc = smc_setup_engine(xdf, lookback=40)
+        if smc.get("state") == "ENTRY_CONFIRMED":
+            add_candidate("SMC_SEQUENCE", smc.get("direction"), 82,
+                          "Sweep → Displacement → FVG → Mitigation → Rejection مكتمل",
+                          smc.get("details", []))
+        else:
+            out["diagnostics"]["rejections"].append("SMC: " + str(smc.get("label", smc.get("state", "غير مكتمل"))))
+    except Exception as exc:
+        out["diagnostics"]["rejections"].append(f"SMC: {exc}")
+
+    # 2) Price Action reversal: a strong reversal candle at a recent range extreme.
+    out["diagnostics"]["schools_checked"].append("PRICE_ACTION_REVERSAL")
+    try:
+        pa = price_action_engine(xdf)
+        direction = pa.get("direction")
+        patterns = [str(z) for z in pa.get("patterns", [])]
+        recognized = {"BULLISH_ENGULFING","BEARISH_ENGULFING","BULLISH_PIN_BAR",
+                      "BEARISH_PIN_BAR","HAMMER","SHOOTING_STAR"}
+        if direction in ("BUY","SELL") and pa.get("candle_quality",0) >= 48 and any(z in recognized for z in patterns):
+            recent = xdf.tail(24)
+            near_edge = ((direction == "BUY" and price <= safe_float(recent["low"].min(),price)+0.65*atr) or
+                         (direction == "SELL" and price >= safe_float(recent["high"].max(),price)-0.65*atr))
+            if near_edge:
+                add_candidate("PRICE_ACTION_REVERSAL", direction, max(65, pa.get("confidence",0)),
+                              "نموذج انعكاس سعري مكتمل قرب طرف النطاق", patterns + pa.get("evidence",[]))
+            else:
+                out["diagnostics"]["rejections"].append("Price Action: نموذج موجود لكن ليس عند طرف نطاق واضح")
+        else:
+            out["diagnostics"]["rejections"].append("Price Action: لا يوجد نموذج انعكاس مكتمل بالقوة المطلوبة")
+    except Exception as exc:
+        out["diagnostics"]["rejections"].append(f"Price Action: {exc}")
+
+    # 3) Traditional S/R bounce: wick rejection at recent support/resistance.
+    out["diagnostics"]["schools_checked"].append("SUPPORT_RESISTANCE_BOUNCE")
+    try:
+        tail = xdf.tail(31)
+        prior = tail.iloc[:-1]
+        support = safe_float(prior["low"].nsmallest(3).median(), np.nan)
+        resistance = safe_float(prior["high"].nlargest(3).median(), np.nan)
+        op=safe_float(last.get("open"),price); hi=safe_float(last.get("high"),price); lo=safe_float(last.get("low"),price); cl=safe_float(last.get("close"),price)
+        lower_wick=min(op,cl)-lo; upper_wick=hi-max(op,cl); body=max(abs(cl-op),1e-12)
+        if np.isfinite(support) and abs(lo-support)<=0.30*atr and cl>op and lower_wick>=0.8*body and cl>support:
+            add_candidate("TRADITIONAL_SUPPORT_BOUNCE", "BUY", 69, "ارتداد من دعم مع ذيل سفلي وإغلاق صاعد", [f"Support {support:.6g}"])
+        if np.isfinite(resistance) and abs(hi-resistance)<=0.30*atr and cl<op and upper_wick>=0.8*body and cl<resistance:
+            add_candidate("TRADITIONAL_RESISTANCE_BOUNCE", "SELL", 69, "ارتداد من مقاومة مع ذيل علوي وإغلاق هابط", [f"Resistance {resistance:.6g}"])
+    except Exception as exc:
+        out["diagnostics"]["rejections"].append(f"S/R: {exc}")
+
+    # 4) Trend continuation: pullback to EMA20/50 followed by a directional close.
+    out["diagnostics"]["schools_checked"].append("TREND_CONTINUATION")
+    try:
+        e20=safe_float(last.get("ema20"),np.nan); e50=safe_float(last.get("ema50"),np.nan); e200=safe_float(last.get("ema200"),np.nan)
+        rsi=safe_float(last.get("rsi"),50); macd=safe_float(last.get("macd"),np.nan); macds=safe_float(last.get("macd_signal"),np.nan)
+        recent=xdf.tail(6)
+        if np.isfinite(e20) and np.isfinite(e50) and np.isfinite(e200):
+            bull=(e20>e50>e200 and price>e20 and safe_float(recent["low"].min(),price)<=e20+0.35*atr and
+                  safe_float(last.get("close"),price)>safe_float(last.get("open"),price) and 48<=rsi<=74 and
+                  (not np.isfinite(macd) or not np.isfinite(macds) or macd>=macds))
+            bear=(e20<e50<e200 and price<e20 and safe_float(recent["high"].max(),price)>=e20-0.35*atr and
+                  safe_float(last.get("close"),price)<safe_float(last.get("open"),price) and 26<=rsi<=52 and
+                  (not np.isfinite(macd) or not np.isfinite(macds) or macd<=macds))
+            if bull: add_candidate("TREND_CONTINUATION", "BUY", 72, "اتجاه صاعد + رجوع EMA20 + استئناف صاعد", [f"RSI {rsi:.1f}"])
+            if bear: add_candidate("TREND_CONTINUATION", "SELL", 72, "اتجاه هابط + رجوع EMA20 + استئناف هابط", [f"RSI {rsi:.1f}"])
+    except Exception as exc:
+        out["diagnostics"]["rejections"].append(f"Continuation: {exc}")
+
+    # 5) Breakout + retest: prior close broke a 20-bar boundary, latest bar retested it.
+    out["diagnostics"]["schools_checked"].append("BREAKOUT_RETEST")
+    try:
+        if len(xdf)>=25:
+            prev=xdf.iloc[-2]; base=xdf.iloc[-22:-2]
+            rh=safe_float(base["high"].max(),np.nan); rl=safe_float(base["low"].min(),np.nan)
+            prev_close=safe_float(prev.get("close"),np.nan)
+            bullish=(np.isfinite(rh) and prev_close>rh and lo<=rh+0.20*atr and price>rh and safe_float(last.get("close"),price)>safe_float(last.get("open"),price))
+            bearish=(np.isfinite(rl) and prev_close<rl and hi>=rl-0.20*atr and price<rl and safe_float(last.get("close"),price)<safe_float(last.get("open"),price))
+            if bullish: add_candidate("BREAKOUT_RETEST", "BUY", 76, "كسر قمة 20 شمعة ثم إعادة اختبار ناجحة", [f"Broken resistance {rh:.6g}"])
+            if bearish: add_candidate("BREAKOUT_RETEST", "SELL", 76, "كسر قاع 20 شمعة ثم إعادة اختبار ناجحة", [f"Broken support {rl:.6g}"])
+    except Exception as exc:
+        out["diagnostics"]["rejections"].append(f"Breakout: {exc}")
+
+    # 6) Classical indicator trend is a standalone lower-priority path, not a veto.
+    out["diagnostics"]["schools_checked"].append("TECHNICAL_INDICATORS")
+    try:
+        e20=safe_float(last.get("ema20"),np.nan); e50=safe_float(last.get("ema50"),np.nan); e200=safe_float(last.get("ema200"),np.nan)
+        rsi=safe_float(last.get("rsi"),50); adx=safe_float(last.get("adx"),0)
+        macd=safe_float(last.get("macd"),np.nan); macds=safe_float(last.get("macd_signal"),np.nan)
+        if np.isfinite(e20+e50+e200) and adx>=20:
+            if price>e20>e50>e200 and rsi>=55 and (not np.isfinite(macd) or not np.isfinite(macds) or macd>macds):
+                add_candidate("TECHNICAL_INDICATORS", "BUY", 64, "توافق EMA + RSI + MACD + ADX", [f"RSI {rsi:.1f}",f"ADX {adx:.1f}"])
+            elif price<e20<e50<e200 and rsi<=45 and (not np.isfinite(macd) or not np.isfinite(macds) or macd<macds):
+                add_candidate("TECHNICAL_INDICATORS", "SELL", 64, "توافق EMA + RSI + MACD + ADX", [f"RSI {rsi:.1f}",f"ADX {adx:.1f}"])
+    except Exception as exc:
+        out["diagnostics"]["rejections"].append(f"Indicators: {exc}")
+
+    # Deduplicate same school/direction and prioritize strongest complete setup.
+    out["candidates"].sort(key=lambda c: (c["confidence"], c["risk_reward_2"]), reverse=True)
+    if out["candidates"]:
+        out["primary"] = out["candidates"][0]
+    return out
 
 
 
@@ -4273,8 +4444,24 @@ def get_all_signals_parallel():
             d = get_historical_data(sym, "6mo", "4h")
             if p is None or d is None: return None
             r = generate_signal(d, p, pn, sym, skip_external_filters=False)
-            lv = r["levels"] or {}
-            sig_ = r["signal"]
+            independent = independent_opportunity_engine(r.get("df", d), p, pn, sym)
+            primary = independent.get("primary")
+            if primary:
+                # Independent setup path wins for discovery; consensus engine remains visible as context.
+                sig_ = primary["direction"]
+                lv = primary["levels"] or {}
+                r["signal"] = sig_
+                r["confidence"] = max(safe_float(r.get("confidence"),0), primary["confidence"])
+                r["levels"] = lv
+                r["execution_status"] = "SIGNAL_READY"
+                r["execution_reason"] = f"{primary['school']}: {primary['reason']}"
+                r["trade_grade"] = "A" if primary["confidence"] >= 75 else ("B" if primary["confidence"] >= 68 else "C")
+                r["independent_opportunity"] = primary
+            else:
+                lv = r["levels"] or {}
+                sig_ = r["signal"]
+            r["opportunity_candidates"] = independent.get("candidates", [])
+            r["opportunity_diagnostics"] = independent.get("diagnostics", {})
 
 
 
@@ -4378,6 +4565,10 @@ def get_all_signals_parallel():
                 "Temporal": r.get("temporal_score", 0),
                 "MTF Available": f"{r.get('mtf_available_count',0)}/{r.get('mtf_total_count',0)}",
                 "Execution": r["execution_status"],
+                "Setup School": (primary.get("school") if primary else "—"),
+                "Setup Reason": (primary.get("reason") if primary else r.get("execution_reason", "—")),
+                "Candidate Count": len(independent.get("candidates", [])),
+                "Candidate Schools": ", ".join(dict.fromkeys(c.get("school", "") for c in independent.get("candidates", []))),
                 "السعر": fmt_price(p, pn),
                 "SL": fmt_price(lv.get("stop_loss"), pn),
                 "SLsrc": lv.get("sources", {}).get("sl", "—"),
@@ -4497,9 +4688,22 @@ def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
         try:
             result = generate_signal(data, price, pair, sym,
                                      skip_external_filters=False)
+            independent = independent_opportunity_engine(result.get("df", data), price, pair, sym)
+            primary = independent.get("primary")
+            if primary:
+                result["signal"] = primary["direction"]
+                result["candidate_direction"] = primary["direction"]
+                result["confidence"] = max(safe_float(result.get("confidence"),0), primary["confidence"])
+                result["levels"] = primary["levels"]
+                result["execution_status"] = "SIGNAL_READY"
+                result["execution_reason"] = f"{primary['school']}: {primary['reason']}"
+                result["independent_opportunity"] = primary
+                result["opportunity_candidates"] = independent.get("candidates", [])
+            elif result["signal"] not in ("BUY", "SELL"):
+                continue
         except Exception:
             continue
-        if result["signal"] == "WAIT" or result["levels"] is None:
+        if result["signal"] not in ("BUY", "SELL") or result["levels"] is None:
             continue
 
 
@@ -4518,9 +4722,12 @@ def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
         ec_s = ec["score"] if ec else 0
         gate_ok, gate_msg = passes_confidence_gate(
             result["confidence"], ec_s)
-        if result.get("execution_status") != "EXECUTE":
+        if result.get("execution_status") not in ("EXECUTE", "SIGNAL_READY"):
             gate_ok = False
             gate_msg = result.get("execution_reason", "Execution filters did not pass")
+        elif result.get("execution_status") == "SIGNAL_READY":
+            gate_ok = False
+            gate_msg = "إشارة مستقلة مكتملة من مدرسة واحدة؛ لم تُلغها المدارس الأخرى. راجع السبريد والأخبار والتوقيت قبل التنفيذ"
         if safe_float(result.get("analysis_completeness"),0) < MIN_ANALYSIS_COMPLETENESS:
             gate_ok = False
             gate_msg = f"اكتمال التحليل أقل من {MIN_ANALYSIS_COMPLETENESS:.0f}%"
@@ -4541,6 +4748,7 @@ def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
             "result": result, "row": best.to_dict(),
             "ec": ec,
             "gate_ok": gate_ok, "gate_msg": gate_msg,
+            "independent_ready": result.get("execution_status") == "SIGNAL_READY",
             "analysis_completeness": result.get("analysis_completeness", 0),
             "smc_quality": result.get("smc_quality_score", 0),
             "temporal_score": result.get("temporal_score", 0),
@@ -5567,16 +5775,20 @@ if _str_res:
         _trades = _str_res.get("trades", [])
         _n = len(_trades)
         _n_pass = _str_res.get("n_pass", 0)
-        _n_watch = _n - _n_pass
+        _n_independent = sum(1 for _t in _trades if _t.get("independent_ready"))
+        _n_watch = _n - _n_pass - _n_independent
 
 
 
 
-        if _n_pass > 0 and _n_watch > 0:
+        if _n_independent > 0 and _n_pass == 0:
+            _summ_color = "#e6c87c"
+            _summ_icon = "⚡"
+            _summ_text = f"تم اكتشاف {_n_independent} فرصة مستقلة مكتملة من مدارس التحليل — لا يشترط إجماعها"
+        elif _n_pass > 0 and (_n_watch > 0 or _n_independent > 0):
             _summ_color = "#7cd4a0"
             _summ_icon = "🎯"
-            _summ_text = (f"**{_n_pass}** عابرة البوابة ✅ · "
-                          f"**{_n_watch}** قوية لكن تحت البوابة ⚠️")
+            _summ_text = (f"**{_n_pass}** عابرة البوابة ✅ · **{_n_independent}** فرص مستقلة · **{_n_watch}** للمراقبة")
         elif _n_pass > 0:
             _summ_color = "#7cd4a0"
             _summ_icon = "🎯"
@@ -5584,8 +5796,7 @@ if _str_res:
         else:
             _summ_color = "#f5c87a"
             _summ_icon = "⚠️"
-            _summ_text = (f"لا صفقات عابرة البوابة الآن — "
-                          f"أقوى {_n} إشارات للمراقبة فقط ⚠️")
+            _summ_text = f"لا توجد فرصة مستقلة مكتملة أو صفقة عابرة للبوابة ضمن النتائج الحالية — تم عرض {_n} مرشحات للمراجعة"
 
 
 
@@ -5625,6 +5836,14 @@ if _str_res:
                     f'font-weight:800; border:1px solid #7cd4a066; margin-left:8px;">'
                     f'✅ عابرة البوابة</span>')
                 _border = "#7cd4a0"
+                _opacity = "1.0"
+            elif t.get("independent_ready"):
+                _badge = (
+                    f'<span style="background:#e6c87c22; color:#e6c87c; '
+                    f'padding:4px 12px; border-radius:16px; font-size:0.8rem; '
+                    f'font-weight:800; border:1px solid #e6c87c66; margin-left:8px;>'
+                    f'⚡ فرصة مستقلة مكتملة</span>')
+                _border = "#e6c87c"
                 _opacity = "1.0"
             else:
                 _badge = (
@@ -5726,13 +5945,15 @@ if _str_res:
 
 
 
+                _setup = _br.get("independent_opportunity", {}) or {}
+                if _setup:
+                    st.markdown(f"**مدرسة الإشارة:** `{_setup.get('school','—')}` · {_setup.get('reason','')}")
                 if not _gate_ok and _gate_msg:
                     st.markdown(
                         f'<div style="margin-top:10px; padding:8px 14px; '
                         f'background:#f5c87a18; border-left:3px solid #f5c87a; '
                         f'border-radius:8px; color:#f5c87a; font-size:0.82rem;">'
-                        f'🔒 <b>سبب عدم الاجتياز:</b> {_gate_msg} — '
-                        f'انتظر تحسّن الشروط قبل الدخول</div>',
+                        f'ℹ️ <b>حالة التنفيذ:</b> {_gate_msg}</div>',
                         unsafe_allow_html=True)
 
 
