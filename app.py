@@ -1,5 +1,5 @@
 # ============================================================
-# BLACK PYRAMID v2014.0 — SMC VISUAL SETUP + ENTRY CHECKLIST ENGINE
+# BLACK PYRAMID v2018.3 — EXECUTION DIAGNOSTICS + DATA INTEGRITY
 # Institutional Analysis Terminal
 # ============================================================
 
@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.1+MTF-DIRECTION-GUARD"
+APP_VERSION = "v2018.3+EXECUTION-DIAGNOSTICS-DATA-INTEGRITY"
 
 
 
@@ -338,6 +338,34 @@ init_state()
 
 
 
+
+
+def safe_int(v, default=0):
+    """Safe integer conversion for optional settings and backtests."""
+    try:
+        if v is None or pd.isna(v):
+            return int(default)
+        return int(float(v))
+    except Exception:
+        return int(default)
+
+
+def assess_data_freshness(index_value, now=None, max_age_hours=8.0):
+    """Assess 4H analysis-bar age conservatively; timestamps may mark bar opens."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        ts = pd.Timestamp(index_value)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(timezone.utc)
+        else:
+            ts = ts.tz_convert(timezone.utc)
+        age = max(0.0, (now - ts.to_pydatetime()).total_seconds() / 3600.0)
+        status = "STALE" if age > float(max_age_hours) else "FRESH_OR_CURRENT_4H_BAR"
+        return {"status": status, "age_hours": round(age, 2),
+                "max_age_hours": float(max_age_hours), "timestamp_utc": ts.strftime("%Y-%m-%d %H:%M UTC")}
+    except Exception:
+        return {"status": "UNKNOWN", "age_hours": None,
+                "max_age_hours": float(max_age_hours), "timestamp_utc": str(index_value)}
 
 
 def safe_float(v, default=np.nan):
@@ -1717,40 +1745,125 @@ def detect_regime(df):
 
 
 
+HTF_OPPOSING_LEVEL_BUFFER_ATR = 0.45
+
+
 @st.cache_data(ttl=180, show_spinner=False)
 def htf_zone_filter(symbol, direction, profile_key):
-    """H4 context + nearby opposing swing filter. Missing data is explicit, never PASS."""
+    """H4 context + nearby opposing swing filter. Returns structured location metadata."""
+    empty_meta = {"level": None, "distance_atr": None, "buffer_atr": HTF_OPPOSING_LEVEL_BUFFER_ATR,
+                  "side": None, "direction": direction}
     try:
         d, source = get_timeframe_data_with_source(symbol, "6mo", "4h")
         if d is None or len(d) < 80:
-            return False, f"H4 DATA_UNAVAILABLE ({source}) — لا يمكن اعتماد المنطقة", "UNKNOWN"
+            return False, f"H4 DATA_UNAVAILABLE ({source}) — لا يمكن اعتماد المنطقة", "UNKNOWN", empty_meta
         x = build_features(d, ASSET_PROFILES[profile_key]); l = x.iloc[-1]
         ip = safe_bool(l.get("in_premium")); id_ = safe_bool(l.get("in_discount"))
         price = safe_float(l.get("close"), np.nan)
         atr = safe_float(l.get("atr"), np.nan)
         if not np.isfinite(price) or not np.isfinite(atr) or atr <= 0:
-            return False, "H4 DATA_UNAVAILABLE — السعر/ATR غير صالح", "UNKNOWN"
-        # Avoid initiating directly into the nearest opposing H4 swing liquidity.
+            return False, "H4 DATA_UNAVAILABLE — السعر/ATR غير صالح", "UNKNOWN", empty_meta
         w = x.tail(80)
         if direction == "BUY":
             highs = w.loc[w.get("swing_high", pd.Series(False, index=w.index)).fillna(False), "high"] if "swing_high" in w else pd.Series(dtype=float)
             above = [safe_float(v, np.nan) for v in highs if safe_float(v, np.nan) > price]
             nearest = min(above) if above else np.nan
-            if np.isfinite(nearest) and (nearest-price) <= 0.45*atr:
-                return False, f"BUY WAIT: مقاومة/سيولة H4 قريبة عند {nearest:.5f} (أقل من 0.45 ATR)", "NEAR_RESISTANCE"
-            if ip: return False, "BUY مرفوض: H4 Premium", "PREMIUM"
-            if id_: return True, "BUY في H4 Discount ✓", "DISCOUNT"
+            if np.isfinite(nearest) and (nearest-price) <= HTF_OPPOSING_LEVEL_BUFFER_ATR*atr:
+                meta = {"level": float(nearest), "distance_atr": float((nearest-price)/atr), "buffer_atr": HTF_OPPOSING_LEVEL_BUFFER_ATR, "side": "RESISTANCE", "direction": direction}
+                return False, f"BUY WAIT: مقاومة/سيولة H4 قريبة عند {nearest:.5f} (أقل من {HTF_OPPOSING_LEVEL_BUFFER_ATR:.2f} ATR)", "NEAR_RESISTANCE", meta
+            if ip: return False, "BUY مرفوض: H4 Premium", "PREMIUM", empty_meta
+            if id_: return True, "BUY في H4 Discount ✓", "DISCOUNT", empty_meta
         elif direction == "SELL":
             lows = w.loc[w.get("swing_low", pd.Series(False, index=w.index)).fillna(False), "low"] if "swing_low" in w else pd.Series(dtype=float)
             below = [safe_float(v, np.nan) for v in lows if safe_float(v, np.nan) < price]
             nearest = max(below) if below else np.nan
-            if np.isfinite(nearest) and (price-nearest) <= 0.45*atr:
-                return False, f"SELL WAIT: دعم/سيولة H4 قريبة عند {nearest:.5f} (أقل من 0.45 ATR)", "NEAR_SUPPORT"
-            if id_: return False, "SELL مرفوض: H4 Discount", "DISCOUNT"
-            if ip: return True, "SELL في H4 Premium ✓", "PREMIUM"
-        return True, "H4 منتصف النطاق — السياق محايد", "MID"
+            if np.isfinite(nearest) and (price-nearest) <= HTF_OPPOSING_LEVEL_BUFFER_ATR*atr:
+                meta = {"level": float(nearest), "distance_atr": float((price-nearest)/atr), "buffer_atr": HTF_OPPOSING_LEVEL_BUFFER_ATR, "side": "SUPPORT", "direction": direction}
+                return False, f"SELL WAIT: دعم/سيولة H4 قريبة عند {nearest:.5f} (أقل من {HTF_OPPOSING_LEVEL_BUFFER_ATR:.2f} ATR)", "NEAR_SUPPORT", meta
+            if id_: return False, "SELL مرفوض: H4 Discount", "DISCOUNT", empty_meta
+            if ip: return True, "SELL في H4 Premium ✓", "PREMIUM", empty_meta
+        return True, "H4 منتصف النطاق — السياق محايد", "MID", empty_meta
     except Exception as e:
-        return False, f"H4 DATA_UNAVAILABLE: {type(e).__name__}", "UNKNOWN"
+        return False, f"H4 DATA_UNAVAILABLE: {type(e).__name__}", "UNKNOWN", empty_meta
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def build_location_execution_plan(symbol, direction, zone, level_meta, profile_key):
+    """Keep directional bias separate from execution location; assess break/retest on M5."""
+    meta = level_meta or {}
+    level = safe_float(meta.get("level"), np.nan)
+    side = meta.get("side")
+    plan = {"direction": direction, "direction_status": "SUPPORTED_CANDIDATE",
+            "entry_status": "BLOCKED_NEAR_OPPOSING_LEVEL", "zone": zone,
+            "level": level if np.isfinite(level) else None,
+            "distance_atr": meta.get("distance_atr"), "break_confirmed": False,
+            "retest_seen": False, "rejection_confirmed": False,
+            "setup": "WAIT_FOR_BREAK_AND_RETEST", "invalidation": None,
+            "message": "الاتجاه المرشح محفوظ؛ التنفيذ محجوب بسبب قرب مستوى H4 المعاكس."}
+    if not np.isfinite(level) or zone not in ("NEAR_SUPPORT", "NEAR_RESISTANCE"):
+        plan["entry_status"] = "NO_LOCATION_BLOCK"
+        plan["setup"] = "NORMAL_ENTRY_EVALUATION"
+        return plan
+    try:
+        d, source = get_timeframe_data_with_source(symbol, "5d", "5m")
+        if d is None or len(d) < 30:
+            plan["setup"] = "WAIT_FOR_M5_DATA"
+            plan["message"] = "بيانات M5 غير كافية؛ لا يمكن تأكيد كسر أو إعادة اختبار."
+            plan["data_source"] = source
+            return plan
+        x = build_features(d, ASSET_PROFILES[profile_key]).tail(30).copy()
+        last = x.iloc[-1]
+        atr5 = safe_float(last.get("atr"), np.nan)
+        if not np.isfinite(atr5) or atr5 <= 0:
+            plan["setup"] = "WAIT_FOR_M5_DATA"
+            plan["message"] = "ATR على M5 غير صالح؛ لا يمكن تقييم إعادة الاختبار."
+            return plan
+        tol = max(0.10 * atr5, 1e-8)
+        post_break = None
+        closes = x["close"].astype(float).tolist()
+        if direction == "SELL" and side == "SUPPORT":
+            for i in range(1, len(closes)):
+                if closes[i-1] >= level and closes[i] < level:
+                    post_break = i
+            if post_break is not None:
+                plan["break_confirmed"] = True
+                later = x.iloc[post_break+1:]
+                if len(later):
+                    touched = bool((later["high"].astype(float) >= level-tol).any())
+                    plan["retest_seen"] = touched
+                    plan["rejection_confirmed"] = bool(touched and safe_float(last.get("close"), np.inf) < level and safe_float(last.get("close"), 0) < safe_float(last.get("open"), 0))
+            plan["invalidation"] = f"إغلاق M5 مستقر أعلى {level:.5f} بعد إعادة الاختبار"
+        elif direction == "BUY" and side == "RESISTANCE":
+            for i in range(1, len(closes)):
+                if closes[i-1] <= level and closes[i] > level:
+                    post_break = i
+            if post_break is not None:
+                plan["break_confirmed"] = True
+                later = x.iloc[post_break+1:]
+                if len(later):
+                    touched = bool((later["low"].astype(float) <= level+tol).any())
+                    plan["retest_seen"] = touched
+                    plan["rejection_confirmed"] = bool(touched and safe_float(last.get("close"), -np.inf) > level and safe_float(last.get("close"), 0) > safe_float(last.get("open"), 0))
+            plan["invalidation"] = f"إغلاق M5 مستقر أسفل {level:.5f} بعد إعادة الاختبار"
+        if plan["rejection_confirmed"]:
+            plan["setup"] = "BREAK_RETEST_REJECTION_CONFIRMED_RECHECK_GATES"
+            plan["message"] = "تم رصد كسر وإعادة اختبار ورفض سعري على M5؛ أعد تقييم جميع بوابات الدخول، ولا تُفتح الصفقة تلقائيًا."
+        elif plan["break_confirmed"] and plan["retest_seen"]:
+            plan["setup"] = "WAIT_FOR_RETEST_REJECTION"
+            plan["message"] = "الكسر وإعادة الاختبار ظهرا؛ انتظر شمعة رفض وإغلاقًا يؤكد الاتجاه."
+        elif plan["break_confirmed"]:
+            plan["setup"] = "WAIT_FOR_RETEST"
+            plan["message"] = "تم رصد إغلاق M5 بعد المستوى؛ انتظر إعادة الاختبار قبل تقييم الدخول."
+        else:
+            plan["setup"] = "WAIT_FOR_CONFIRMED_BREAK"
+            plan["message"] = "لم يُرصد كسر M5 مؤكد للمستوى؛ لا تطارد السعر قرب الدعم/المقاومة."
+        plan["m5_atr"] = float(atr5)
+        plan["retest_tolerance"] = float(tol)
+        plan["data_source"] = source
+    except Exception as e:
+        plan["setup"] = "LOCATION_DATA_UNAVAILABLE"
+        plan["message"] = f"تعذر تقييم Break & Retest على M5: {type(e).__name__}"
+    return plan
 
 
 
@@ -2208,8 +2321,10 @@ def unified_intelligence_engine(base_buy, base_sell, pa, smc_setup):
     conflicts=[]; hard=False
     if direction=="BUY" and ps>=65 and pb<35: conflicts.append("Price Action قوي ضد BUY"); hard=True
     if direction=="SELL" and pb>=65 and ps<35: conflicts.append("Price Action قوي ضد SELL"); hard=True
-    if direction in ("BUY","SELL") and sd in ("BUY","SELL") and sd!=direction and seq>=58:
-        conflicts.append(f"SMC Sequence {sd} يعارض الاتجاه المرشح {direction}"); hard=True
+    if direction in ("BUY","SELL") and sd in ("BUY","SELL") and sd!=direction:
+        conflicts.append(f"SMC {sd} يعارض الاتجاه المرشح {direction}؛ حالة النموذج {state}")
+        if seq >= 58:
+            hard=True
     return {"buy_score":round(buy,2),"sell_score":round(sell,2),
       "direction":direction,"pa_buy":pb,"pa_sell":ps,"pa_direction":pa.get("direction"),
       "pa_patterns":pa.get("patterns",[]),"pa_evidence":pa.get("evidence",[]),
@@ -3595,12 +3710,15 @@ def generate_signal(df, current_price, pair_name, symbol,
         for n in efn: flt[n] = {"pass": True, "msg": "Backtest"}
         ntb = False
     else:
-        ho, hm, hz = htf_zone_filter(symbol, cand, profile_key)
+        ho, hm, hz, htf_level_meta = htf_zone_filter(symbol, cand, profile_key)
+        location_plan = build_location_execution_plan(symbol, cand, hz, htf_level_meta, profile_key)
         htf_decision = evaluate_htf_discount_exception(cand, ho, hm, hz, smc_setup, entry_checklist, lv, rok)
         ho = htf_decision["allowed"]
         hm = htf_decision["message"]
         flt["HTF Zone"] = {"pass": ho, "msg": hm, "zone": hz,
-                            "exception": htf_decision["exception"], "status": htf_decision["status"]}
+                            "exception": htf_decision["exception"], "status": htf_decision["status"],
+                            "level_meta": htf_level_meta, "location_plan": location_plan,
+                            "direction_candidate": cand, "direction_supported": True}
         if not ho: ap = False; br_ = hm
         elif htf_decision["exception"]: sp.append(("HTF Discount Exception", 4))
         lo_, lm = ltf_entry_trigger(symbol, cand, profile_key)
@@ -3707,7 +3825,20 @@ def generate_signal(df, current_price, pair_name, symbol,
              "execution_status": es, "execution_reason": er},
         mtf_details=mtfd, filters=flt, smc_setup=smc_setup, levels=lv if rok else None,
         pair_name=pair_name)
+    diagnostic_reasons = []
+    for _fname, _fdata in flt.items():
+        if isinstance(_fdata, dict) and not _fdata.get("pass", True):
+            diagnostic_reasons.append(f"{_fname}: {_fdata.get('msg', 'لم يجتز')}")
+    _rr2_diag = safe_float((lv or {}).get("risk_reward_2"), np.nan)
+    if np.isfinite(_rr2_diag) and _rr2_diag < 1.80:
+        diagnostic_reasons.append(f"RR TP2 أقل من 1.80 ({_rr2_diag:.2f})")
+    _smc_dir = smc_setup.get("direction", "NEUTRAL")
+    _smc_state = smc_setup.get("state", "NO_SETUP")
+    if cand in ("BUY", "SELL") and _smc_dir in ("BUY", "SELL") and _smc_dir != cand:
+        diagnostic_reasons.append(f"SMC اتجاه {_smc_dir} غير مؤكد/مخالف للاتجاه المرشح {cand} — {_smc_state}")
     return {"signal": signal, "confidence": conf, "raw_confidence": rc, "smc_setup": smc_setup,
+            "diagnostic_reasons": diagnostic_reasons,
+            "smc_direction_interpretation": ("COUNTER_TREND_OBSERVATION" if _smc_dir in ("BUY","SELL") and _smc_dir != cand and _smc_state != "ENTRY_CONFIRMED" else "ALIGNED_OR_NEUTRAL"),
             "analysis_audit": analysis_audit,
             "analysis_completeness": analysis_audit["completeness"],
             "entry_checklist": entry_checklist,
@@ -3726,6 +3857,10 @@ def generate_signal(df, current_price, pair_name, symbol,
             "soft_penalties": pt, "soft_advisories": adv,
             "filter_results": flt, "all_filters_passed": ap,
             "filter_block_reason": br_, "regime": sc["regime"],
+            "execution_diagnostics": {"direction_candidate": cand,
+                "direction_status": "SUPPORTED_CANDIDATE",
+                "entry_status": ("BLOCKED_BY_LOCATION" if hz in ("NEAR_SUPPORT", "NEAR_RESISTANCE") and not ho else "OTHER_GATES"),
+                "location_plan": location_plan if not skip_external_filters else None},
             "intelligence_conflicts": unified.get("conflicts", []),
             "dxy_bias": sc["dxy_bias"], "usd_msg": sc["usd_msg"],
             "divergence": sc["divergence"], "reasons": sc["reasons"] + cr,
@@ -5023,10 +5158,19 @@ if st.button(f"🔎 تحليل {_selected} فقط", key="btn_analyze_selected", 
                 _spot = float(_sdf["close"].iloc[-1])
             _result = generate_signal(_sdf, _spot, _selected, _sel_symbol,
                                       skip_external_filters=False)
+            _freshness = assess_data_freshness(_sdf.index[-1], max_age_hours=8.0)
+            if _freshness["status"] == "STALE":
+                _result["signal"] = "WAIT"
+                _result["confidence"] = 0.0
+                _result["execution_status"] = "WAIT"
+                _result["execution_reason"] = (f"DATA_STALE: آخر شمعة أقدم من {_freshness['max_age_hours']:.0f} ساعات "
+                                                f"({_freshness['age_hours']:.1f} ساعة)؛ حدّث البيانات قبل اعتماد الإشارة.")
+                _result.setdefault("diagnostic_reasons", []).append(_result["execution_reason"])
             st.session_state.selected_pair_analysis = {
                 "pair":_selected, "symbol":_sel_symbol, "result":_result,
                 "source":_source, "data_time":str(_sdf.index[-1]),
                 "analysis_time":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                "freshness":_freshness,
                 "price":_spot, "change":_chg, "raw_df":_sdf}
         else:
             st.session_state.selected_pair_analysis = {
@@ -5067,6 +5211,16 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
             if _ui.get("pa_evidence"): st.write("أدلة Price Action: " + " · ".join(_ui.get("pa_evidence",[])))
         _ec = _ar.get("entry_checklist", {}) or {}
         _htf_gate = (_ar.get("filter_results", {}) or _ar.get("filters", {}) or {}).get("HTF Zone", {}) or {}
+        _loc_plan = _htf_gate.get("location_plan", {}) or {}
+        if _htf_gate.get("zone") in ("NEAR_SUPPORT", "NEAR_RESISTANCE"):
+            st.warning(f"اتجاه الصفقة المرشحة: {_htf_gate.get('direction_candidate', _sig)} — الاتجاه لا يُرفض تلقائيًا؛ التنفيذ محجوب بسبب مستوى H4 المعاكس.")
+            st.info(f"خطة التنفيذ البديلة: {_loc_plan.get('message', 'انتظر كسرًا وإعادة اختبار مؤكّدين.')}")
+            _lp1, _lp2, _lp3 = st.columns(3)
+            _lp1.metric("حالة الكسر M5", "مؤكد" if _loc_plan.get("break_confirmed") else "غير مؤكد")
+            _lp2.metric("إعادة الاختبار", "مرصودة" if _loc_plan.get("retest_seen") else "لم تظهر")
+            _lp3.metric("رفض سعري", "مؤكد" if _loc_plan.get("rejection_confirmed") else "بانتظار")
+            if _loc_plan.get("invalidation"):
+                st.caption("إبطال السيناريو: " + str(_loc_plan["invalidation"]))
         with st.expander("🎯 Entry Checklist — Trend / Momentum / Pullback / Trigger", expanded=True):
             _checks = _ec.get("checks", {}) or {}
             _check_cols = st.columns(2)
@@ -5123,13 +5277,34 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
                         "sweep": bool(_smc_diag.get("sweep")), "displacement": bool(_smc_diag.get("displacement")),
                         "fvg": bool(_smc_diag.get("fvg")), "mitigation": bool(_smc_diag.get("mitigation")),
                         "rejection": bool(_smc_diag.get("rejection")), "checklist_pass": bool(_ec.get("passed")),
-                        "rr_tp1": _rr1_diag, "rr_tp2": _rr2_diag, "rr_tp3": _rr3_diag})
+                        "rr_tp1": _rr1_diag, "rr_tp2": _rr2_diag, "rr_tp3": _rr3_diag,
+                        "entry_block_type": ("LOCATION" if _htf_zone_diag in ("NEAR_SUPPORT", "NEAR_RESISTANCE") else "OTHER"),
+                        "location_setup": _loc_plan.get("setup"),
+                        "location_level": _loc_plan.get("level"),
+                        "break_confirmed": bool(_loc_plan.get("break_confirmed")),
+                        "retest_seen": bool(_loc_plan.get("retest_seen")),
+                        "rejection_confirmed": bool(_loc_plan.get("rejection_confirmed"))})
                 st.caption(f"إجمالي اللقطات المسجلة في الجلسة: {len(st.session_state.bp_rejected_snapshots)} — التسجيل لا يتتبع نتيجة السعر المستقبلية بعد.")
                 if st.session_state.bp_rejected_snapshots:
                     _tracker_df = pd.DataFrame(st.session_state.bp_rejected_snapshots)
                     st.dataframe(_tracker_df.drop(columns=["key"], errors="ignore"), use_container_width=True, hide_index=True)
                     st.download_button("⬇️ تنزيل سجل الإشارات المرفوضة CSV", _tracker_df.drop(columns=["key"], errors="ignore").to_csv(index=False).encode("utf-8-sig"), file_name="BLACK_PYRAMID_rejected_signals.csv", mime="text/csv")
 
+        _fresh = _pair_analysis.get("freshness", {"status":"UNKNOWN"})
+        if _fresh.get("status") == "STALE":
+            st.error(f"بيانات قديمة: عمر آخر شمعة {_fresh.get('age_hours')} ساعة. تم تحويل الإشارة إلى WAIT.")
+        elif _fresh.get("status") == "FRESH_OR_CURRENT_4H_BAR":
+            st.caption(f"حداثة البيانات: {_fresh.get('age_hours')} ساعة · ضمن نافذة شمعة 4H الحالية/الأخيرة")
+        else:
+            st.warning("تعذر التحقق من حداثة توقيت الشمعة؛ تعامل مع الإشارة بحذر.")
+        _diag_reasons = _ar.get("diagnostic_reasons", [])
+        with st.expander("🧾 جميع أسباب WAIT / الرفض والتعارضات", expanded=False):
+            if _diag_reasons:
+                for _reason in _diag_reasons:
+                    st.write(f"• {_reason}")
+            else:
+                st.write("لا توجد موانع مسجلة في التشخيص التفصيلي.")
+            st.write("تفسير تعارض SMC:", _ar.get("smc_direction_interpretation", "غير متاح"))
         _meta1,_meta2,_meta3 = st.columns(3)
         _meta1.caption(f"🕒 وقت التحليل: {_pair_analysis['analysis_time']}")
         _meta2.caption(f"📡 المصدر: {_pair_analysis['source']}")
