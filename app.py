@@ -76,12 +76,12 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.5+UNIFIED-EXECUTION-ENGINE"
+APP_VERSION = "v2018.6+OPPORTUNITY-SCANNER-BALANCED"
 
 
 
 
-MODE = "balanced"
+MODE = "relaxed"
 MAX_STRONG_TRADES = 3
 
 
@@ -94,9 +94,9 @@ _GATE_PRESETS = {
     "balanced": {"gate": 75.0, "a_plus": 82.0, "a": 75.0, "b": 68.0,
                  "c": 60.0, "gap": 12, "cs_a_plus": 78, "cs_a": 75,
                  "cs_b": 62, "cs_c": 52},
-    "relaxed":  {"gate": 72.0, "a_plus": 80.0, "a": 72.0, "b": 65.0,
-                 "c": 55.0, "gap": 10, "cs_a_plus": 75, "cs_a": 72,
-                 "cs_b": 60, "cs_c": 48},
+    "relaxed":   {"gate": 68.0, "a_plus": 80.0, "a": 72.0, "b": 65.0,
+                 "c": 55.0, "gap": 8, "cs_a_plus": 72, "cs_a": 68,
+                 "cs_b": 58, "cs_c": 48},
 }
 _p = _GATE_PRESETS.get(MODE, _GATE_PRESETS["balanced"])
 
@@ -109,7 +109,7 @@ B_MIN               = _p["b"]
 C_MIN               = _p["c"]
 MIN_SIGNAL_GAP      = _p["gap"]
 MIN_EMIT_CONFIDENCE = _p["gate"]
-MIN_ANALYSIS_COMPLETENESS = 65.0
+MIN_ANALYSIS_COMPLETENESS = 55.0
 
 
 
@@ -2299,7 +2299,12 @@ def entry_checklist_engine(df, direction, pa=None, smc_setup=None, mtf_bias="NEU
     out["trigger_type"]=trigger_type
     out["checks"]["trigger"]={"pass":trigger_ok,"label":"Entry Trigger","detail":trigger_type or "لا يوجد Trigger اتجاهي مؤكد"}
     passed=[v["pass"] for v in out["checks"].values()]
-    out["pass_count"]=sum(passed); out["passed"]=all(passed)
+    out["pass_count"]=sum(passed)
+    core_ok=all(bool(out["checks"].get(k,{}).get("pass")) for k in ("trend","momentum","trigger"))
+    # Balanced execution: allow a 3/4 setup when ONLY the pullback is missing.
+    # This avoids missing strong impulse/reversal entries while preserving core confirmation.
+    out["balanced_pullback_exception"]=bool(core_ok and not out["checks"].get("pullback",{}).get("pass"))
+    out["passed"]=bool(all(passed) or out["balanced_pullback_exception"])
     out["status"]="CHECKLIST_PASS" if out["passed"] else "WAIT_CHECKLIST"
     out["reasons"]=[v["detail"] for v in out["checks"].values() if not v["pass"]]
     return out
@@ -3834,10 +3839,10 @@ def generate_signal(df, current_price, pair_name, symbol,
     wo = (wk == "NEUTRAL" or (cand == "BUY" and wk == "BULLISH") or
           (cand == "SELL" and wk == "BEARISH"))
     flt["Weekly Bias"] = {"pass": wo, "msg": f"Weekly: {wk}"}
-    flt["Confluence"] = {"pass": wc >= 35, "msg": f"Confluence: {wc:.0f}/100 (حد أدنى للتنفيذ 35)"}
-    if not skip_external_filters and wc < 35:
+    flt["Confluence"] = {"pass": wc >= 25, "msg": f"Confluence: {wc:.0f}/100 (حد أدنى للتنفيذ 25)"}
+    if not skip_external_filters and wc < 25:
         ap = False
-        br_ = br_ or f"Confluence ضعيف ({wc:.0f}/100 < 35)"
+        br_ = br_ or f"Confluence ضعيف ({wc:.0f}/100 < 25)"
     rc = conf
     pt, ap2 = compute_soft_penalty(sp, strict=True)
     ec = clamp(rc - pt, 0, 95)
@@ -4432,8 +4437,7 @@ def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
     valid = df[df["الإشارة"].isin(["BUY", "SELL"])].copy()
     if valid.empty:
         return {"status": "NONE",
-                "message": "كل الأزواج في حالة WAIT الآن — لا يوجد اتجاه واضح. "
-                           "هذا طبيعي في أوقات التذبذب أو إغلاق السوق."}
+                "message": "لا يوجد اتجاه مرشح واضح حاليًا. راجع تغطية البيانات والفريمات ثم أعد التحديث."}
 
 
 
