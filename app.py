@@ -1,5 +1,5 @@
 # ============================================================
-# BLACK PYRAMID v2018.3 — EXECUTION DIAGNOSTICS + DATA INTEGRITY
+# BLACK PYRAMID v2018.5 — UNIFIED REVERSAL / CONTINUATION / BREAKOUT EXECUTION
 # Institutional Analysis Terminal
 # ============================================================
 
@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.3+EXECUTION-DIAGNOSTICS-DATA-INTEGRITY"
+APP_VERSION = "v2018.5+UNIFIED-EXECUTION-ENGINE"
 
 
 
@@ -3741,6 +3741,10 @@ def generate_signal(df, current_price, pair_name, symbol,
         ap = False; br_ = "Entry Checklist: " + "؛ ".join(entry_checklist.get("reasons",[]))
     efn = ["HTF Zone", "LTF Trigger", "Session", "Volatility",
            "Kill Zone","OTE","Displacement","News Window"]
+    execution_setup_type = "UNCLASSIFIED"
+    valid_reversal_path = False
+    valid_breakout_path = False
+    location_plan = None
     if skip_external_filters:
         for n in efn: flt[n] = {"pass": True, "msg": "Backtest"}
         ntb = False
@@ -3751,8 +3755,40 @@ def generate_signal(df, current_price, pair_name, symbol,
         if reversal_opportunity and pa_result.get("direction") == cand and hz in ("NEAR_SUPPORT", "NEAR_RESISTANCE", "PREMIUM", "DISCOUNT"):
             htf_decision.update(allowed=True, exception=True, status="REVERSAL_LOCATION_PASS",
                 message=f"فرصة ارتداد {cand}: تأكيد برايس أكشن عند منطقة HTF؛ لا يتم رفضها لمجرد قرب الدعم/المقاومة أو Premium/Discount")
-        ho = htf_decision["allowed"]
-        hm = htf_decision["message"]
+        # Classify the setup by LOCATION, not by a bullish/bearish candle alone.
+        # A BUY reversal belongs at support/discount; a SELL reversal at resistance/premium.
+        reversal_location_ok = ((cand == "BUY" and hz in ("NEAR_SUPPORT", "DISCOUNT")) or
+                                (cand == "SELL" and hz in ("NEAR_RESISTANCE", "PREMIUM")))
+        valid_reversal_path = bool(reversal_opportunity and pa_result.get("direction") == cand and reversal_location_ok)
+        opposing_location = ((cand == "BUY" and hz == "NEAR_RESISTANCE") or
+                             (cand == "SELL" and hz == "NEAR_SUPPORT"))
+        valid_breakout_path = bool(opposing_location and location_plan.get("rejection_confirmed"))
+        if valid_reversal_path:
+            execution_setup_type = "REVERSAL"
+            htf_decision.update(allowed=True, exception=True, status="CONFIRMED_REVERSAL_LOCATION",
+                message=f"REVERSAL {cand}: ارتداد مؤكد في موقع مناسب؛ استثناء موقع الارتداد مُفعّل")
+            ho = True; hm = htf_decision["message"]
+            if not entry_checklist.get("passed", False):
+                # Reversal may omit the pullback leg only; trend/momentum/trigger must pass.
+                _rev_checks = entry_checklist.get("checks", {})
+                _rev_required = all(bool(_rev_checks.get(k, {}).get("pass", False)) for k in ("momentum", "trigger"))
+                if not _rev_required:
+                    valid_reversal_path = False
+                    ap = False; br_ = "REVERSAL_BLOCKED: momentum/trigger confirmation missing"
+                else:
+                    entry_checklist["reversal_exception"] = True
+                    entry_checklist["reasons"] = list(entry_checklist.get("reasons", [])) + ["استثناء ارتداد: تم تجاوز شرط الرجوع فقط مع بقاء الزخم والمحفز إلزاميين"]
+        elif opposing_location:
+            execution_setup_type = "BREAKOUT"
+            if valid_breakout_path:
+                hm = "BREAKOUT: كسر + إعادة اختبار + رفض سعري مؤكّد على M5"
+                ho = True
+            else:
+                ho = False
+                hm = "BREAKOUT WAIT: لا دخول قبل كسر المستوى وإعادة اختباره وظهور رفض سعري على M5"
+                ap = False; br_ = hm
+        else:
+            execution_setup_type = "CONTINUATION"
         flt["HTF Zone"] = {"pass": ho, "msg": hm, "zone": hz,
                             "exception": htf_decision["exception"], "status": htf_decision["status"],
                             "level_meta": htf_level_meta, "location_plan": location_plan,
@@ -3790,13 +3826,18 @@ def generate_signal(df, current_price, pair_name, symbol,
         ntb, ntm = news_time_block(st.session_state.get("economic_events") or [], pair_name)
         flt["News Window"] = {"pass": not ntb, "msg": ntm or "لا خبر"}
         if ntb: ap = False; br_ = br_ or ntm
+    if skip_external_filters:
+        execution_setup_type = "BACKTEST"
     mo, mm = is_market_open(pair_name)
     flt["Market Open"] = {"pass": mo, "msg": mm}
     if not mo and not skip_external_filters: ap = False; br_ = br_ or mm
     wo = (wk == "NEUTRAL" or (cand == "BUY" and wk == "BULLISH") or
           (cand == "SELL" and wk == "BEARISH"))
     flt["Weekly Bias"] = {"pass": wo, "msg": f"Weekly: {wk}"}
-    flt["Confluence"] = {"pass": wc >= 50, "msg": f"Confluence: {wc:.0f}/100"}
+    flt["Confluence"] = {"pass": wc >= 35, "msg": f"Confluence: {wc:.0f}/100 (حد أدنى للتنفيذ 35)"}
+    if not skip_external_filters and wc < 35:
+        ap = False
+        br_ = br_ or f"Confluence ضعيف ({wc:.0f}/100 < 35)"
     rc = conf
     pt, ap2 = compute_soft_penalty(sp, strict=True)
     ec = clamp(rc - pt, 0, 95)
@@ -3854,6 +3895,22 @@ def generate_signal(df, current_price, pair_name, symbol,
             es, er = "EXECUTE", f"🟢 B (Conf {ec:.0f}% / Confirm {cs:.0f})"
         else:
             es, er = "WAIT", "لا اجتياز"
+    # Single source of truth: EXECUTE is impossible when any required execution
+    # condition is blocked, even if a score/grade elsewhere looks strong.
+    if es == "EXECUTE":
+        _location_ok = (execution_setup_type not in ("BREAKOUT",) or valid_breakout_path)
+        _checklist_ok = bool(entry_checklist.get("passed", False) or valid_reversal_path)
+        _levels_ok = bool(rok and lv and safe_float(lv.get("stop_loss"), np.nan) > 0)
+        if signal not in ("BUY", "SELL") or not ap or not _location_ok or not _checklist_ok or not _levels_ok:
+            es = "WAIT"
+            _why = br_ or ("خطة الموقع لم تتأكد" if not _location_ok else "شروط الدخول/المستويات غير مكتملة")
+            er = "UNIFIED EXECUTION GATE: " + _why
+    candidate_confidence = ec
+    candidate_direction = cand
+    if es != "EXECUTE" and signal in ("BUY", "SELL"):
+        signal = "WAIT"
+        tg = "WAIT"
+        ec = 0.0
     conf = ec
     adv = ", ".join(f"{n}({p})" for n,p in sp) or "None"
     analysis_audit = build_full_analysis_audit(
@@ -3895,6 +3952,16 @@ def generate_signal(df, current_price, pair_name, symbol,
             "confirmation_ok": co, "confirmation_score": cs,
             "confirmation_reasons": cr, "confirmation_blockers": cbl,
             "execution_status": es, "execution_reason": er, "trade_grade": tg,
+            "execution_setup_type": execution_setup_type,
+            "candidate_direction": candidate_direction,
+            "candidate_confidence": candidate_confidence,
+            "execution_plan": {"setup_type": execution_setup_type, "direction": candidate_direction,
+                "entry": safe_float(current_price, np.nan),
+                "stop_loss": safe_float((lv or {}).get("stop_loss"), np.nan),
+                "take_profit_1": safe_float((lv or {}).get("target1"), np.nan),
+                "take_profit_2": safe_float((lv or {}).get("target2"), np.nan),
+                "take_profit_3": safe_float((lv or {}).get("target3"), np.nan),
+                "status": es, "reason": er},
             "soft_penalties": pt, "soft_advisories": adv,
             "filter_results": flt, "all_filters_passed": ap,
             "filter_block_reason": br_, "regime": sc["regime"],
@@ -5238,6 +5305,21 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
         _m2.metric("BUY Score",f"{_ar.get('buy_score',0):.1f}")
         _m3.metric("SELL Score",f"{_ar.get('sell_score',0):.1f}")
         _m4.metric("تأكيد",f"{_ar.get('confirmation_score',0):.1f}/100")
+        _xp = _ar.get("execution_plan", {}) or {}
+        _setup_names = {"REVERSAL":"ارتداد", "CONTINUATION":"استمرار الاتجاه", "BREAKOUT":"اختراق وإعادة اختبار", "BACKTEST":"اختبار تاريخي"}
+        st.markdown("### 🎯 Unified Trade Plan — خطة الصفقة الموحدة")
+        st.write(f"**نوع الفرصة:** {_setup_names.get(_xp.get('setup_type'), _xp.get('setup_type','غير محدد'))} · **القرار:** {_xp.get('status','WAIT')} · **الاتجاه:** {_xp.get('direction',_sig)}")
+        if _al:
+            _pcols = st.columns(5)
+            _pcols[0].metric("Entry", fmt_price(_xp.get("entry"),_selected))
+            _pcols[1].metric("Stop Loss", fmt_price(_xp.get("stop_loss"),_selected))
+            _pcols[2].metric("TP1", fmt_price(_xp.get("take_profit_1"),_selected))
+            _pcols[3].metric("TP2", fmt_price(_xp.get("take_profit_2"),_selected))
+            _pcols[4].metric("TP3", fmt_price(_xp.get("take_profit_3"),_selected))
+        if _xp.get("status") == "EXECUTE":
+            st.success("اجتازت الفرصة بوابة التنفيذ الموحدة. راجع مستويات الدخول والاستوب والأهداف قبل التنفيذ.")
+        else:
+            st.warning("لا توجد صفقة جاهزة الآن: " + str(_xp.get("reason",_ar.get("execution_reason","WAIT"))))
         _ui = _ar.get("unified_intelligence", {}) or {}; _pa = _ar.get("price_action", {}) or {}
         with st.expander("🧠 V2012 Premium Intelligence — دمج الأدلة والتعارضات", expanded=True):
             _u1,_u2,_u3,_u4 = st.columns(4)
