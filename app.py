@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.7+INDEPENDENT-SETUP-ENGINES"
+APP_VERSION = "v2018.8+INDEPENDENT-SETUP-CONSISTENCY"
 
 
 
@@ -4697,6 +4697,9 @@ def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
                 result["levels"] = primary["levels"]
                 result["execution_status"] = "SIGNAL_READY"
                 result["execution_reason"] = f"{primary['school']}: {primary['reason']}"
+                result["trade_grade"] = ("A+" if primary["confidence"] >= 82 else
+                                          "A" if primary["confidence"] >= 75 else
+                                          "B" if primary["confidence"] >= 68 else "C")
                 result["independent_opportunity"] = primary
                 result["opportunity_candidates"] = independent.get("candidates", [])
             elif result["signal"] not in ("BUY", "SELL"):
@@ -5478,6 +5481,33 @@ if st.button(f"🔎 تحليل {_selected} فقط", key="btn_analyze_selected", 
                 _spot = float(_sdf["close"].iloc[-1])
             _result = generate_signal(_sdf, _spot, _selected, _sel_symbol,
                                       skip_external_filters=False)
+            _independent = independent_opportunity_engine(_result.get("df", _sdf), _spot, _selected, _sel_symbol)
+            _primary = _independent.get("primary")
+            if _primary:
+                _pl = _primary["levels"]
+                _result["signal"] = _primary["direction"]
+                _result["candidate_direction"] = _primary["direction"]
+                _result["candidate_confidence"] = _primary["confidence"]
+                _result["confidence"] = max(safe_float(_result.get("confidence"), 0), _primary["confidence"])
+                _result["levels"] = _pl
+                _result["execution_status"] = "SIGNAL_READY"
+                _result["execution_reason"] = f"{_primary['school']}: {_primary['reason']}"
+                _result["trade_grade"] = ("A+" if _primary["confidence"] >= 82 else
+                                           "A" if _primary["confidence"] >= 75 else
+                                           "B" if _primary["confidence"] >= 68 else "C")
+                _result["independent_opportunity"] = _primary
+                _result["opportunity_candidates"] = _independent.get("candidates", [])
+                _result["opportunity_diagnostics"] = _independent.get("diagnostics", {})
+                _result["execution_setup_type"] = _primary["school"]
+                _result["execution_plan"] = {
+                    "setup_type": _primary["school"], "direction": _primary["direction"],
+                    "entry": _primary["entry"], "stop_loss": _pl["stop_loss"],
+                    "take_profit_1": _pl["target1"], "take_profit_2": _pl["target2"],
+                    "take_profit_3": _pl["target3"], "status": "SIGNAL_READY",
+                    "reason": f"{_primary['school']}: {_primary['reason']}"}
+            else:
+                _result["opportunity_candidates"] = []
+                _result["opportunity_diagnostics"] = _independent.get("diagnostics", {})
             _freshness = assess_data_freshness(_sdf.index[-1], max_age_hours=8.0)
             if _freshness["status"] == "STALE":
                 _result["signal"] = "WAIT"
@@ -5485,6 +5515,8 @@ if st.button(f"🔎 تحليل {_selected} فقط", key="btn_analyze_selected", 
                 _result["execution_status"] = "WAIT"
                 _result["execution_reason"] = (f"DATA_STALE: آخر شمعة أقدم من {_freshness['max_age_hours']:.0f} ساعات "
                                                 f"({_freshness['age_hours']:.1f} ساعة)؛ حدّث البيانات قبل اعتماد الإشارة.")
+                _result.setdefault("execution_plan", {})["status"] = "WAIT"
+                _result["execution_plan"]["reason"] = _result["execution_reason"]
                 _result.setdefault("diagnostic_reasons", []).append(_result["execution_reason"])
             st.session_state.selected_pair_analysis = {
                 "pair":_selected, "symbol":_sel_symbol, "result":_result,
@@ -5530,8 +5562,14 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
             _pcols[4].metric("TP3", fmt_price(_xp.get("take_profit_3"),_selected))
         if _xp.get("status") == "EXECUTE":
             st.success("اجتازت الفرصة بوابة التنفيذ الموحدة. راجع مستويات الدخول والاستوب والأهداف قبل التنفيذ.")
+        elif _xp.get("status") == "SIGNAL_READY":
+            _ind = _ar.get("independent_opportunity", {}) or {}
+            st.success(f"فرصة مستقلة مكتملة من مدرسة {_ind.get('school', 'تحليل مستقلة')} — {_ind.get('reason', _xp.get('reason',''))}. المستويات صالحة تحليليًا؛ حالة الوسيط/السبريد والأخبار تُراجع منفصلًا.")
         else:
-            st.warning("لا توجد صفقة جاهزة الآن: " + str(_xp.get("reason",_ar.get("execution_reason","WAIT"))))
+            st.warning("لا توجد فرصة مستقلة مكتملة حاليًا: " + str(_xp.get("reason",_ar.get("execution_reason","WAIT"))))
+        _independent_selected = _ar.get("independent_opportunity", {}) or {}
+        if _independent_selected:
+            st.caption(f"مدرسة اكتشاف الفرصة: {_independent_selected.get('school','—')} · {_independent_selected.get('reason','')}")
         _ui = _ar.get("unified_intelligence", {}) or {}; _pa = _ar.get("price_action", {}) or {}
         with st.expander("🧠 V2012 Premium Intelligence — دمج الأدلة والتعارضات", expanded=True):
             _u1,_u2,_u3,_u4 = st.columns(4)
@@ -5569,8 +5607,10 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
             if _ec.get("pullback_zone"):
                 _pz = _ec["pullback_zone"]
                 st.caption(f"منطقة الرجوع الأقرب: {_pz.get('name')} · السعر {fmt_price(_pz.get('price'),_selected)} · المسافة {_pz.get('distance_atr')} ATR")
-            if _ec.get("passed"):
-                st.success("اكتملت شروط الدخول الأربعة. هذا لا يلغي فلاتر المخاطر أو التنفيذ الأخرى.")
+            if _ec.get("passed") and _ec.get("pass_count",0) >= 4:
+                st.success("اكتملت البنود الأربعة في Entry Checklist. وتظل حالة التنفيذ المستقلة ظاهرة بشكل منفصل.")
+            elif _ec.get("passed"):
+                st.success(f"اجتاز الـ Checklist وفق قاعدة الاستثناء المتوازن ({_ec.get('pass_count',0)}/4). البنود الأربعة لم تكتمل كلها؛ وتظل حالة التنفيذ مستقلة.")
             else:
                 st.warning("الدخول محجوب حتى اكتمال الشروط: " + " | ".join(_ec.get("reasons", [])))
         # V2016: explicit gate diagnostics + rejection snapshot log
