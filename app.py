@@ -1,5 +1,5 @@
 # ============================================================
-# BLACK PYRAMID v2018.7 — INDEPENDENT SETUP ENGINES / MULTI-SCHOOL SIGNAL SCANNER
+# BLACK PYRAMID v2018.9 — SCHOOL-SPECIFIC STRUCTURAL STOP LOSS / INDEPENDENT SETUP ENGINES
 # Institutional Analysis Terminal
 # ============================================================
 
@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.8+INDEPENDENT-SETUP-CONSISTENCY"
+APP_VERSION = "v2018.9+SCHOOL-STRUCTURAL-STOP-LOSS"
 
 
 
@@ -3989,6 +3989,130 @@ def generate_signal(df, current_price, pair_name, symbol,
 
 
 
+def calculate_school_structural_levels(df, direction, entry, atr, school, evidence=None, base_levels=None):
+    """Build a school-aware structural stop, then re-anchor targets to the resulting risk."""
+    if df is None or len(df) < 10 or direction not in ("BUY", "SELL"):
+        return None
+    evidence = [str(v) for v in (evidence or [])]
+    tail = df.tail(80).copy()
+    profile = profile_for("XAU/USD") if False else None  # profile is not needed for the structural calculation
+    try:
+        swings = find_confirmed_swings(tail, order=3)
+    except Exception:
+        swings = tail
+    is_buy = direction == "BUY"
+    sign = 1.0 if is_buy else -1.0
+    latest = df.iloc[-1]
+    buffer = max(0.12 * atr, entry * 0.00002)
+    structural = np.nan
+    source = ""
+
+    def last_swing(kind):
+        flag = "swing_low" if kind == "low" else "swing_high"
+        price_col = "swing_low_price" if kind == "low" else "swing_high_price"
+        if flag in swings.columns:
+            rows = swings.loc[swings[flag].fillna(False)]
+            if len(rows):
+                vals = pd.to_numeric(rows[price_col] if price_col in rows else rows["low" if kind == "low" else "high"], errors="coerce").dropna()
+                vals = vals[vals < entry] if kind == "low" else vals[vals > entry]
+                if len(vals):
+                    return float(vals.iloc[-1])
+        return np.nan
+
+    # Prefer the invalidation point belonging to the setup's own school.
+    if school in ("TRADITIONAL_SUPPORT_BOUNCE", "TRADITIONAL_RESISTANCE_BOUNCE"):
+        import re
+        pattern = r"(?:Support|Resistance)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"
+        vals = []
+        for item in evidence:
+            m = re.search(pattern, item, re.I)
+            if m:
+                try: vals.append(float(m.group(1)))
+                except Exception: pass
+        if vals:
+            structural = vals[-1]
+            source = "Support/Resistance zone"
+        else:
+            structural = last_swing("low" if is_buy else "high")
+            source = "Nearest confirmed swing (S/R fallback)"
+    elif school == "BREAKOUT_RETEST":
+        import re
+        pattern = r"Broken (?:resistance|support)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)"
+        vals = []
+        for item in evidence:
+            m = re.search(pattern, item, re.I)
+            if m:
+                try: vals.append(float(m.group(1)))
+                except Exception: pass
+        broken = vals[-1] if vals else np.nan
+        retest_extreme = safe_float(latest.get("low" if is_buy else "high"), entry)
+        if np.isfinite(broken):
+            structural = min(broken, retest_extreme) if is_buy else max(broken, retest_extreme)
+            source = "Breakout level + retest extreme"
+        else:
+            structural = retest_extreme
+            source = "Retest candle extreme"
+    elif school == "SMC_SEQUENCE":
+        # Liquidity sweep invalidation: beyond the recent sweep-side extreme.
+        recent = df.tail(24)
+        structural = safe_float(recent["low"].min() if is_buy else recent["high"].max(), np.nan)
+        source = "Liquidity-sweep extreme"
+    elif school == "PRICE_ACTION_REVERSAL":
+        recent = df.tail(4)
+        structural = safe_float(recent["low"].min() if is_buy else recent["high"].max(), np.nan)
+        source = "Reversal-pattern wick extreme"
+    elif school == "TREND_CONTINUATION":
+        structural = last_swing("low" if is_buy else "high")
+        if not np.isfinite(structural):
+            recent = df.tail(12)
+            structural = safe_float(recent["low"].min() if is_buy else recent["high"].max(), np.nan)
+            source = "12-bar structure fallback"
+        else:
+            source = "Last confirmed Higher Low" if is_buy else "Last confirmed Lower High"
+    else:  # indicator trend or any future school
+        structural = last_swing("low" if is_buy else "high")
+        if not np.isfinite(structural):
+            recent = df.tail(12)
+            structural = safe_float(recent["low"].min() if is_buy else recent["high"].max(), np.nan)
+        source = "Confirmed swing structure"
+
+    if not np.isfinite(structural):
+        return None
+    sl = structural - buffer if is_buy else structural + buffer
+    # Ensure the stop is outside the structure and not inside normal noise.
+    min_risk = max(0.35 * atr, buffer * 1.5)
+    if is_buy and entry - sl < min_risk:
+        sl = entry - min_risk
+    elif (not is_buy) and sl - entry < min_risk:
+        sl = entry + min_risk
+    risk = abs(entry - sl)
+    # Reject implausibly distant structural stops rather than silently replacing them with ATR.
+    if not np.isfinite(risk) or risk <= 0 or risk > 3.5 * atr:
+        return None
+
+    old = base_levels or {}
+    def target_or_r(name, rr, beyond):
+        candidate = safe_float(old.get(name), np.nan)
+        if np.isfinite(candidate):
+            candidate_rr = (candidate-entry)*sign/risk
+            if candidate_rr >= rr and (candidate-entry)*sign > 0 and (not np.isfinite(beyond) or (candidate-beyond)*sign > 0):
+                return candidate
+        return entry + sign * risk * rr
+    t1 = target_or_r("target1", 0.80, np.nan)
+    t2 = target_or_r("target2", 1.30, t1)
+    t3 = target_or_r("target3", 1.90, t2)
+    rr1 = (t1-entry)*sign/risk
+    rr2 = (t2-entry)*sign/risk
+    rr3 = (t3-entry)*sign/risk
+    return {
+        "entry": entry, "stop_loss": sl, "target1": t1, "target2": t2, "target3": t3,
+        "risk": risk, "risk_reward_1": rr1, "risk_reward_2": rr2, "risk_reward_3": rr3,
+        "sources": {"sl": f"{source} + {buffer/atr:.2f} ATR buffer", "tp1": "Structural level or 0.8R",
+                    "tp2": "Structural level or 1.3R", "tp3": "Structural level or 1.9R"},
+        "sl_level_price": structural, "sl_method": "SCHOOL_SPECIFIC_STRUCTURAL"
+    }
+
+
 def independent_opportunity_engine(df, current_price, pair_name, symbol=None):
     """Independent setup generators. A valid setup from one school is not vetoed by another school.
     Returns candidates with their own direction, entry, structural SL and three targets.
@@ -4010,41 +4134,22 @@ def independent_opportunity_engine(df, current_price, pair_name, symbol=None):
     def add_candidate(school, direction, confidence, reason, evidence=None):
         if direction not in ("BUY", "SELL"):
             return
-        levels = None
+        base_levels = None
         try:
-            levels = calculate_ict_sl_tp(xdf, direction, price, profile_for(pair_name))
+            base_levels = calculate_ict_sl_tp(xdf, direction, price, profile_for(pair_name))
+        except Exception:
+            base_levels = None
+        # Each school places its stop beyond its own invalidation structure.
+        try:
+            levels = calculate_school_structural_levels(
+                xdf, direction, price, atr, school, evidence=evidence, base_levels=base_levels
+            )
         except Exception:
             levels = None
-        # Structural fallback: stop behind the latest local swing, with ATR buffer.
-        def structural_levels():
-            tail = xdf.tail(12)
-            if direction == "BUY":
-                structural = safe_float(tail["low"].min(), price - atr)
-                sl_ = min(structural - 0.15*atr, price - 0.65*atr)
-            else:
-                structural = safe_float(tail["high"].max(), price + atr)
-                sl_ = max(structural + 0.15*atr, price + 0.65*atr)
-            risk_ = abs(price-sl_)
-            if risk_ <= 0 or risk_ > 4.0*atr:
-                return None
-            sign_ = 1 if direction == "BUY" else -1
-            return {"entry":price, "stop_loss":sl_, "target1":price+sign_*risk_,
-                    "target2":price+sign_*1.8*risk_, "target3":price+sign_*2.6*risk_,
-                    "risk":risk_, "risk_reward_1":1.0, "risk_reward_2":1.8,
-                    "risk_reward_3":2.6, "sources":{"sl":"Structural swing + 0.15 ATR",
-                    "tp1":"1R","tp2":"1.8R","tp3":"2.6R"}}
-        if not levels:
-            levels = structural_levels()
         try:
-            valid, why = validate_levels(direction, levels, profile_for(pair_name)) if levels else (False, "لا توجد مستويات")
+            valid, why = validate_levels(direction, levels, profile_for(pair_name)) if levels else (False, "لا يوجد مستوى هيكلي صالح لهذه المدرسة")
         except Exception:
-            valid, why = False, "تعذر التحقق من المستويات"
-        if not valid:
-            levels = structural_levels()
-            try:
-                valid, why = validate_levels(direction, levels, profile_for(pair_name)) if levels else (False, "وقف هيكلي غير مناسب")
-            except Exception:
-                valid, why = False, "تعذر التحقق من المستويات الهيكلية"
+            valid, why = False, "تعذر التحقق من المستويات الهيكلية"
         if not valid:
             out["diagnostics"]["rejections"].append(f"{school}: {why}")
             return
