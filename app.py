@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.0+SMC-VISUAL-CLARITY"
+APP_VERSION = "v2018.0+ENTRY-INTELLIGENCE-REPAIR"
 
 
 
@@ -1569,8 +1569,8 @@ def get_timeframe_data_with_source(symbol, period, interval):
 @st.cache_data(ttl=120, show_spinner=False)
 def get_mtf_analysis(symbol, pair_name=None):
     # Higher timeframes dominate; the 5-minute chart is only an entry-timing aid.
-    fr = {"Daily": ("1y","1d",4.0), "4H": ("6mo","4h",3.0),
-          "1H": ("3mo","1h",2.0), "15M": ("30d","15m",1.0),
+    fr = {"Daily": ("1y","1d",1.0), "4H": ("6mo","4h",3.0),
+          "1H": ("3mo","1h",2.5), "15M": ("30d","15m",1.5),
           "5M": ("5d","5m",0.5)}
     rs = {}; bu = be = tot = 0.0
     for n, (period, interval, weight) in fr.items():
@@ -1690,23 +1690,39 @@ def detect_regime(df):
 
 @st.cache_data(ttl=180, show_spinner=False)
 def htf_zone_filter(symbol, direction, profile_key):
-    """Fail closed: missing HTF data is never treated as a valid pass."""
+    """H4 context + nearby opposing swing filter. Missing data is explicit, never PASS."""
     try:
-        d = get_historical_data(symbol, "1y", "1d")
-        if d is None or len(d) < 60:
-            return False, "DATA_UNAVAILABLE: HTF daily data insufficient", "UNKNOWN"
-        x = build_features(d, ASSET_PROFILES[profile_key])
-        if x is None or len(x) == 0:
-            return False, "DATA_UNAVAILABLE: HTF features unavailable", "UNKNOWN"
-        l = x.iloc[-1]
+        d, source = get_timeframe_data_with_source(symbol, "6mo", "4h")
+        if d is None or len(d) < 80:
+            return False, f"H4 DATA_UNAVAILABLE ({source}) — لا يمكن اعتماد المنطقة", "UNKNOWN"
+        x = build_features(d, ASSET_PROFILES[profile_key]); l = x.iloc[-1]
         ip = safe_bool(l.get("in_premium")); id_ = safe_bool(l.get("in_discount"))
-        if direction == "BUY" and ip: return False, "BUY مرفوض: HTF Premium", "PREMIUM"
-        if direction == "SELL" and id_: return False, "SELL مرفوض: HTF Discount", "DISCOUNT"
-        if direction == "BUY" and id_: return True, "BUY في Discount", "DISCOUNT"
-        if direction == "SELL" and ip: return True, "SELL في Premium", "PREMIUM"
-        return True, "HTF محايد", "MID"
-    except Exception as exc:
-        return False, f"DATA_UNAVAILABLE: HTF error ({type(exc).__name__})", "UNKNOWN"
+        price = safe_float(l.get("close"), np.nan)
+        atr = safe_float(l.get("atr"), np.nan)
+        if not np.isfinite(price) or not np.isfinite(atr) or atr <= 0:
+            return False, "H4 DATA_UNAVAILABLE — السعر/ATR غير صالح", "UNKNOWN"
+        # Avoid initiating directly into the nearest opposing H4 swing liquidity.
+        w = x.tail(80)
+        if direction == "BUY":
+            highs = w.loc[w.get("swing_high", pd.Series(False, index=w.index)).fillna(False), "high"] if "swing_high" in w else pd.Series(dtype=float)
+            above = [safe_float(v, np.nan) for v in highs if safe_float(v, np.nan) > price]
+            nearest = min(above) if above else np.nan
+            if np.isfinite(nearest) and (nearest-price) <= 0.45*atr:
+                return False, f"BUY WAIT: مقاومة/سيولة H4 قريبة عند {nearest:.5f} (أقل من 0.45 ATR)", "NEAR_RESISTANCE"
+            if ip: return False, "BUY مرفوض: H4 Premium", "PREMIUM"
+            if id_: return True, "BUY في H4 Discount ✓", "DISCOUNT"
+        elif direction == "SELL":
+            lows = w.loc[w.get("swing_low", pd.Series(False, index=w.index)).fillna(False), "low"] if "swing_low" in w else pd.Series(dtype=float)
+            below = [safe_float(v, np.nan) for v in lows if safe_float(v, np.nan) < price]
+            nearest = max(below) if below else np.nan
+            if np.isfinite(nearest) and (price-nearest) <= 0.45*atr:
+                return False, f"SELL WAIT: دعم/سيولة H4 قريبة عند {nearest:.5f} (أقل من 0.45 ATR)", "NEAR_SUPPORT"
+            if id_: return False, "SELL مرفوض: H4 Discount", "DISCOUNT"
+            if ip: return True, "SELL في H4 Premium ✓", "PREMIUM"
+        return True, "H4 منتصف النطاق — السياق محايد", "MID"
+    except Exception as e:
+        return False, f"H4 DATA_UNAVAILABLE: {type(e).__name__}", "UNKNOWN"
+
 
 
 def evaluate_htf_discount_exception(direction, htf_pass, htf_msg, htf_zone, smc_setup, entry_checklist, levels, level_valid):
@@ -1738,26 +1754,42 @@ def evaluate_htf_discount_exception(direction, htf_pass, htf_msg, htf_zone, smc_
 
 
 
-@st.cache_data(ttl=180, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def ltf_entry_trigger(symbol, direction, profile_key):
-    """Fail closed on missing LTF data; require a directional trigger."""
+    """Require a real M15/M5 directional trigger; unavailable data is not a pass."""
     try:
-        d = get_historical_data(symbol, "3mo", "1h")
-        if d is None or len(d) < 60: return False, "DATA_UNAVAILABLE: LTF data insufficient"
-        x = build_features(d, ASSET_PROFILES[profile_key])
-        if x is None or len(x) < 3: return False, "DATA_UNAVAILABLE: LTF features insufficient"
-        l = x.iloc[-1]; p = x.iloc[-2]
-        if direction == "BUY":
-            if safe_bool(l.get("bos_bullish")): return True, "BOS صاعد"
-            if safe_bool(l.get("liquidity_sweep_bullish")): return True, "Sweep صاعد"
-            if (l["close"] > l["open"] and p["close"] < p["open"] and safe_bool(l.get("fvg_bullish"))): return True, "Engulfing+FVG"
-        elif direction == "SELL":
-            if safe_bool(l.get("bos_bearish")): return True, "BOS هابط"
-            if safe_bool(l.get("liquidity_sweep_bearish")): return True, "Sweep هابط"
-            if (l["close"] < l["open"] and p["close"] > p["open"] and safe_bool(l.get("fvg_bearish"))): return True, "Engulfing+FVG"
-        return False, "لا يوجد LTF trigger مؤكد"
-    except Exception as exc:
-        return False, f"DATA_UNAVAILABLE: LTF error ({type(exc).__name__})"
+        found = []
+        for tf, period, interval in (("M15", "30d", "15m"), ("M5", "5d", "5m")):
+            d, source = get_timeframe_data_with_source(symbol, period, interval)
+            if d is None or len(d) < 60:
+                continue
+            x = build_features(d, ASSET_PROFILES[profile_key])
+            if len(x) < 3: continue
+            l, prev = x.iloc[-1], x.iloc[-2]
+            o, c = safe_float(l.get("open"), np.nan), safe_float(l.get("close"), np.nan)
+            h, lo = safe_float(l.get("high"), np.nan), safe_float(l.get("low"), np.nan)
+            po, pc = safe_float(prev.get("open"), np.nan), safe_float(prev.get("close"), np.nan)
+            atr = safe_float(l.get("atr"), np.nan)
+            if not all(np.isfinite(v) for v in (o,c,h,lo,po,pc,atr)) or atr <= 0: continue
+            if direction == "BUY":
+                bos = safe_bool(l.get("bos_bullish")) or safe_bool(l.get("mss_bullish"))
+                sweep = safe_bool(l.get("liquidity_sweep_bullish")) and c > o
+                engulf = c > o and pc < po and c >= po and o <= pc and safe_bool(l.get("fvg_bullish"))
+                impulse = c > o and (c-o) >= 0.35*atr and c > safe_float(prev.get("high"), np.inf)
+            else:
+                bos = safe_bool(l.get("bos_bearish")) or safe_bool(l.get("mss_bearish"))
+                sweep = safe_bool(l.get("liquidity_sweep_bearish")) and c < o
+                engulf = c < o and pc > po and c <= po and o >= pc and safe_bool(l.get("fvg_bearish"))
+                impulse = c < o and (o-c) >= 0.35*atr and c < safe_float(prev.get("low"), -np.inf)
+            if bos or sweep or engulf or impulse:
+                reason = "BOS/MSS" if bos else "Sweep + rejection" if sweep else "Engulfing + FVG" if engulf else "Displacement candle"
+                found.append(f"{tf}: {reason} ({source})")
+        if found:
+            return True, "تأكيد دخول قصير المدى: " + " | ".join(found)
+        return False, "لا يوجد Trigger مؤكد على M15/M5 — انتظر كسرًا أو Sweep/رفضًا أو Displacement"
+    except Exception as e:
+        return False, f"LTF DATA_UNAVAILABLE: {type(e).__name__}"
+
 
 
 def session_filter(pair_name, strict=True):
@@ -1921,68 +1953,74 @@ PILLAR_WEIGHTS = {"structure": 0.28, "trend": 0.18, "momentum": 0.14,
 
 
 def smc_setup_engine(df, lookback=40):
-    """Chronological SMC sequence: sweep -> displacement -> FVG -> later mitigation -> rejection.
-    Events must occur in order, in the same direction, and within lookback bars.
-    """
+    """Sequential SMC validation: sweep -> displacement -> FVG -> mitigation -> rejection."""
     result = {"direction":"NEUTRAL", "state":"NO_SETUP", "label":"لا يوجد نموذج مكتمل",
               "sweep":False, "displacement":False, "fvg":False, "mitigation":False,
               "rejection":False, "zone_low":None, "zone_high":None, "target":None,
-              "invalid_reason":None, "details":[], "event_indices":{}}
-    if df is None or len(df) < 10:
+              "invalid_reason":None, "details":[]}
+    if df is None or len(df) < 12:
         result.update(state="INSUFFICIENT_DATA", label="بيانات غير كافية"); return result
-    w = df.tail(max(int(lookback), 10)).copy().reset_index(drop=False).rename(columns={"index":"_event_time"})
+    w = df.tail(max(lookback, 12)).copy().reset_index(drop=True)
     last = w.iloc[-1]
     atr = safe_float(last.get("atr"), 0.0)
     if not atr or atr <= 0:
         result.update(state="INSUFFICIENT_DATA", label="ATR غير متاح"); return result
     events=[]
-    for i,row in w.iterrows():
-        if safe_bool(row.get("liquidity_sweep_bullish")): events.append((i,"BUY","SWEEP"))
-        if safe_bool(row.get("liquidity_sweep_bearish")): events.append((i,"SELL","SWEEP"))
-        body=abs(safe_float(row.get("close"),0)-safe_float(row.get("open"),0))
-        row_atr=safe_float(row.get("atr"),atr)
-        if row_atr>0 and body>=1.2*row_atr:
-            if row.get("close",0)>row.get("open",0): events.append((i,"BUY","DISPLACEMENT"))
-            elif row.get("close",0)<row.get("open",0): events.append((i,"SELL","DISPLACEMENT"))
-    # Choose the latest sweep and only accept later, same-direction events.
-    sweeps=[e for e in events if e[2]=="SWEEP"]
-    if not sweeps:
-        result.update(state="WAITING_FOR_SWEEP",label="انتظار سحب السيولة"); return result
-    si, direction, _=sweeps[-1]
-    result["direction"]=direction; result["sweep"]=True
-    result["event_indices"]["sweep"]=si
-    disp=[e for e in events if e[1]==direction and e[2]=="DISPLACEMENT" and e[0]>si]
-    if not disp:
-        result.update(state="WAITING_FOR_DISPLACEMENT",label="Sweep مرصود — انتظار Displacement لاحق",details=[f"Sweep index: {si}"]); return result
-    di=disp[-1][0]; result["displacement"]=True; result["event_indices"]["displacement"]=di
-    lo_col,hi_col,flag=(("fvg_bull_low","fvg_bull_high","fvg_bullish") if direction=="BUY" else ("fvg_bear_low","fvg_bear_high","fvg_bearish"))
-    zones=[]
-    if flag in w.columns and lo_col in w.columns and hi_col in w.columns:
-        for zi in range(di+1,len(w)):
-            row=w.iloc[zi]
-            if safe_bool(row.get(flag)):
-                lo=safe_float(row.get(lo_col),np.nan); hi=safe_float(row.get(hi_col),np.nan)
-                if np.isfinite(lo) and np.isfinite(hi) and hi>lo: zones.append((zi,lo,hi))
-    if not zones:
-        result.update(state="WAITING_FOR_FVG",label="Displacement مرصود — انتظار FVG لاحقة"); return result
-    fi,zlo,zhi=zones[-1]; result.update(fvg=True,zone_low=zlo,zone_high=zhi); result["event_indices"]["fvg"]=fi
-    # Mitigation must happen on a bar after FVG creation; current close must be inside zone.
-    mitigations=[i for i in range(fi+1,len(w)) if safe_float(w.iloc[i].get("low"),np.inf)<=zhi and safe_float(w.iloc[i].get("high"),-np.inf)>=zlo]
-    if not mitigations:
-        result.update(state="WAITING_FOR_RETRACEMENT",label="انتظار عودة السعر للـ FVG بعد تكوينها"); return result
-    mi=mitigations[-1]; result["mitigation"]=True; result["event_indices"]["mitigation"]=mi
-    c=safe_float(last.get("close"),0); o=safe_float(last.get("open"),0)
-    # Confirm on the latest candle only, and only if it revisits the zone and closes directionally away.
-    touched=safe_float(last.get("low"),np.inf)<=zhi and safe_float(last.get("high"),-np.inf)>=zlo
-    result["rejection"]=bool(touched and ((direction=="BUY" and c>o and c>zhi) or (direction=="SELL" and c<o and c<zlo)))
-    if result["rejection"]: result["event_indices"]["rejection"]=len(w)-1
+    for i, row in w.iterrows():
+        if safe_bool(row.get("liquidity_sweep_bullish")): events.append((i,"BUY"))
+        if safe_bool(row.get("liquidity_sweep_bearish")): events.append((i,"SELL"))
+    if not events:
+        result.update(state="WAITING_FOR_SWEEP", label="انتظار سحب السيولة"); return result
+    sweep_i, direction = events[-1]
+    result["direction"] = direction
+    result["sweep"] = True
+    # Displacement must occur AFTER the selected directional sweep.
+    disp_i = None
+    for i in range(sweep_i+1, len(w)):
+        row=w.iloc[i]; a=safe_float(row.get("atr"),0)
+        body=safe_float(row.get("close"),0)-safe_float(row.get("open"),0)
+        if a>0 and ((direction=="BUY" and body>=1.2*a) or (direction=="SELL" and body<=-1.2*a)):
+            disp_i=i; break
+    result["displacement"] = disp_i is not None
+    if disp_i is None:
+        result.update(state="WAITING_FOR_DISPLACEMENT", label="Sweep مرصود — انتظار Displacement لاحق")
+        return result
+    # Only accept a directional FVG formed after that displacement.
+    lo_col,hi_col,flag = (("fvg_bull_low","fvg_bull_high","fvg_bullish") if direction=="BUY"
+                          else ("fvg_bear_low","fvg_bear_high","fvg_bearish"))
+    fvg_i=None; zlo=zhi=None
+    for i in range(disp_i+1,len(w)):
+        row=w.iloc[i]
+        if safe_bool(row.get(flag)):
+            lo=safe_float(row.get(lo_col),np.nan); hi=safe_float(row.get(hi_col),np.nan)
+            if np.isfinite(lo) and np.isfinite(hi) and hi>lo:
+                fvg_i=i; zlo,zhi=lo,hi; break
+    result["fvg"] = fvg_i is not None
+    if fvg_i is None:
+        result.update(state="WAITING_FOR_FVG", label="Displacement مؤكد — انتظار FVG لاحق")
+        return result
+    result["zone_low"],result["zone_high"]=zlo,zhi
+    # Mitigation must occur after the FVG exists; confirmation is evaluated on the latest closed bar.
+    post=w.iloc[fvg_i+1:]
+    if len(post):
+        touched=((post["low"]<=zhi)&(post["high"]>=zlo)).any()
+        result["mitigation"] = bool(touched)
+    if not result["mitigation"]:
+        result.update(state="WAITING_FOR_RETRACEMENT", label="انتظار عودة السعر إلى FVG بعد تكوّنه")
+        return result
+    cur=last; close=safe_float(cur.get("close"),0); op=safe_float(cur.get("open"),0)
+    result["rejection"] = bool((direction=="BUY" and close>op and close>zlo) or
+                                (direction=="SELL" and close<op and close<zhi))
+    if not result["rejection"]:
+        result.update(state="WAITING_FOR_CONFIRMATION", label="تمت ملامسة FVG — انتظار رفض سعري")
+        return result
     target_col="swing_high_price" if direction=="BUY" else "swing_low_price"
     if target_col in w.columns:
-        vals=w[target_col].dropna(); result["target"]=safe_float(vals.iloc[-1],None) if len(vals) else None
-    if not result["rejection"]: state="WAITING_FOR_CONFIRMATION"; label="المنطقة لُمست — انتظار إغلاق رفض واضح خارجها"
-    else: state="ENTRY_CONFIRMED"; label="تسلسل SMC مكتمل زمنيًا — راجع بقية شروط التنفيذ"
-    result.update(state=state,label=label)
-    result["details"]=[f"الاتجاه: {direction}",f"Sweep index: {si}",f"Displacement index: {di}",f"FVG index: {fi}",f"Mitigation index: {mi}",f"Rejection: {'نعم' if result['rejection'] else 'لا'}"]
+        vals=w[target_col].dropna()
+        result["target"]=safe_float(vals.iloc[-1],None) if len(vals) else None
+    result.update(state="ENTRY_CONFIRMED", label="تسلسل SMC مكتمل — راجع موقع الدخول وفلتر التنفيذ")
+    result["details"]=[f"Sweep عند الشمعة {sweep_i}",f"Displacement بعده عند {disp_i}",
+                       f"FVG بعد Displacement عند {fvg_i}","Mitigation لاحق مؤكد","رفض سعري على آخر شمعة"]
     return result
 
 
@@ -3530,7 +3568,10 @@ def generate_signal(df, current_price, pair_name, symbol,
         elif htf_decision["exception"]: sp.append(("HTF Discount Exception", 4))
         lo_, lm = ltf_entry_trigger(symbol, cand, profile_key)
         flt["LTF Trigger"] = {"pass": lo_, "msg": lm}
-        if not lo_: sp.append(("LTF", 6))
+        if not lo_:
+            ap = False
+            br_ = br_ or lm
+            sp.append(("LTF", 6))
         _strict_session = (profile_key == "crypto")
         so, sm, sl_ = session_filter(pair_name, strict=_strict_session)
         if not so and MODE != "strict":
@@ -4906,8 +4947,7 @@ def render_smc_visual_setup(df, setup=None, pair_name=""):
     setup = setup or {}
     zl = safe_float(setup.get("zone_low"), np.nan); zh = safe_float(setup.get("zone_high"), np.nan)
     if np.isfinite(zl) and np.isfinite(zh) and zh > zl:
-        x_end = d.index[-1] + (d.index[-1] - d.index[-2]) if len(d.index) > 1 else d.index[-1]
-        fig.add_shape(type="rect", x0=d.index[-2] if len(d.index) > 1 else d.index[-1], x1=x_end, y0=zl, y1=zh,
+        fig.add_shape(type="rect", x0=d.index[-1], x1=d.index[-1], y0=zl, y1=zh,
                       fillcolor="rgba(220,170,45,0.24)", line=dict(color="#D5AF37", dash="dash"))
         fig.add_trace(go.Scatter(x=[d.index[-1]], y=[zh], mode="markers", marker=dict(size=8, color="#D5AF37"),
             name="Current Setup FVG", hovertemplate=f"Setup FVG<br>Low: {zl:.5f}<br>High: {zh:.5f}<extra></extra>"))
@@ -4983,7 +5023,7 @@ if _pair_analysis and _pair_analysis.get("pair") == _selected:
             _u2.metric("Price Action SELL",f"{_ui.get('pa_sell',0):.1f}/100")
             _u3.metric("PA Patterns",", ".join(_ui.get("pa_patterns",[])) or "لا يوجد")
             _u4.metric("SMC Sequence",f"{_ui.get('smc_sequence_score',0)}/100")
-            st.caption("أوزان الدمج: المحرك الأصلي 82% · Price Action 10% · تسلسل SMC 8%. هذه أوزان أولية وليست مثبتة بالاختبار التاريخي.")
+            st.caption("أوزان الدمج: المحرك الأصلي 82% · Price Action 10% · تسلسل SMC 8%. أضيفت بوابة H4 ومشغّل M15/M5 لتأكيد موقع وتوقيت الدخول.")
             _conflicts=_ui.get("conflicts",[]) or _ui.get("pa_conflicts",[])
             if _conflicts: st.warning("تعارضات: " + " | ".join(_conflicts))
             else: st.success("لا يوجد تعارض رئيسي مكتشف من محرك الدمج.")
