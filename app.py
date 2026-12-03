@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2017.0+SMC-VISUAL-CLARITY"
+APP_VERSION = "v2018.0+SMC-VISUAL-CLARITY"
 
 
 
@@ -1690,19 +1690,23 @@ def detect_regime(df):
 
 @st.cache_data(ttl=180, show_spinner=False)
 def htf_zone_filter(symbol, direction, profile_key):
+    """Fail closed: missing HTF data is never treated as a valid pass."""
     try:
         d = get_historical_data(symbol, "1y", "1d")
-        if d is None or len(d) < 60: return True, "HTF غير متاح", "UNKNOWN"
-        x = build_features(d, ASSET_PROFILES[profile_key]); l = x.iloc[-1]
+        if d is None or len(d) < 60:
+            return False, "DATA_UNAVAILABLE: HTF daily data insufficient", "UNKNOWN"
+        x = build_features(d, ASSET_PROFILES[profile_key])
+        if x is None or len(x) == 0:
+            return False, "DATA_UNAVAILABLE: HTF features unavailable", "UNKNOWN"
+        l = x.iloc[-1]
         ip = safe_bool(l.get("in_premium")); id_ = safe_bool(l.get("in_discount"))
         if direction == "BUY" and ip: return False, "BUY مرفوض: HTF Premium", "PREMIUM"
         if direction == "SELL" and id_: return False, "SELL مرفوض: HTF Discount", "DISCOUNT"
-        if direction == "BUY" and id_: return True, "BUY في Discount ✅", "DISCOUNT"
-        if direction == "SELL" and ip: return True, "SELL في Premium ✅", "PREMIUM"
+        if direction == "BUY" and id_: return True, "BUY في Discount", "DISCOUNT"
+        if direction == "SELL" and ip: return True, "SELL في Premium", "PREMIUM"
         return True, "HTF محايد", "MID"
-    except Exception: return True, "HTF فشل", "UNKNOWN"
-
-
+    except Exception as exc:
+        return False, f"DATA_UNAVAILABLE: HTF error ({type(exc).__name__})", "UNKNOWN"
 
 
 def evaluate_htf_discount_exception(direction, htf_pass, htf_msg, htf_zone, smc_setup, entry_checklist, levels, level_valid):
@@ -1736,26 +1740,24 @@ def evaluate_htf_discount_exception(direction, htf_pass, htf_msg, htf_zone, smc_
 
 @st.cache_data(ttl=180, show_spinner=False)
 def ltf_entry_trigger(symbol, direction, profile_key):
+    """Fail closed on missing LTF data; require a directional trigger."""
     try:
         d = get_historical_data(symbol, "3mo", "1h")
-        if d is None or len(d) < 60: return True, "LTF غير متاح"
+        if d is None or len(d) < 60: return False, "DATA_UNAVAILABLE: LTF data insufficient"
         x = build_features(d, ASSET_PROFILES[profile_key])
-        if len(x) < 3: return True, "LTF قصير"
+        if x is None or len(x) < 3: return False, "DATA_UNAVAILABLE: LTF features insufficient"
         l = x.iloc[-1]; p = x.iloc[-2]
         if direction == "BUY":
-            if safe_bool(l.get("bos_bullish")): return True, "BOS صاعد ✅"
-            if safe_bool(l.get("liquidity_sweep_bullish")): return True, "Sweep صاعد ✅"
-            if (l["close"] > l["open"] and p["close"] < p["open"]
-                and safe_bool(l.get("fvg_bullish"))): return True, "Engulfing+FVG ✅"
-        if direction == "SELL":
-            if safe_bool(l.get("bos_bearish")): return True, "BOS هابط ✅"
-            if safe_bool(l.get("liquidity_sweep_bearish")): return True, "Sweep هابط ✅"
-            if (l["close"] < l["open"] and p["close"] > p["open"]
-                and safe_bool(l.get("fvg_bearish"))): return True, "Engulfing+FVG ✅"
-        return False, "لا trigger"
-    except Exception: return True, "LTF فشل"
-
-
+            if safe_bool(l.get("bos_bullish")): return True, "BOS صاعد"
+            if safe_bool(l.get("liquidity_sweep_bullish")): return True, "Sweep صاعد"
+            if (l["close"] > l["open"] and p["close"] < p["open"] and safe_bool(l.get("fvg_bullish"))): return True, "Engulfing+FVG"
+        elif direction == "SELL":
+            if safe_bool(l.get("bos_bearish")): return True, "BOS هابط"
+            if safe_bool(l.get("liquidity_sweep_bearish")): return True, "Sweep هابط"
+            if (l["close"] < l["open"] and p["close"] > p["open"] and safe_bool(l.get("fvg_bearish"))): return True, "Engulfing+FVG"
+        return False, "لا يوجد LTF trigger مؤكد"
+    except Exception as exc:
+        return False, f"DATA_UNAVAILABLE: LTF error ({type(exc).__name__})"
 
 
 def session_filter(pair_name, strict=True):
@@ -1919,56 +1921,69 @@ PILLAR_WEIGHTS = {"structure": 0.28, "trend": 0.18, "momentum": 0.14,
 
 
 def smc_setup_engine(df, lookback=40):
-    """Sequential SMC/ICT setup recognition (diagnostic; does not force trades)."""
+    """Chronological SMC sequence: sweep -> displacement -> FVG -> later mitigation -> rejection.
+    Events must occur in order, in the same direction, and within lookback bars.
+    """
     result = {"direction":"NEUTRAL", "state":"NO_SETUP", "label":"لا يوجد نموذج مكتمل",
               "sweep":False, "displacement":False, "fvg":False, "mitigation":False,
               "rejection":False, "zone_low":None, "zone_high":None, "target":None,
-              "invalid_reason":None, "details":[]}
+              "invalid_reason":None, "details":[], "event_indices":{}}
     if df is None or len(df) < 10:
-        result["state"] = "INSUFFICIENT_DATA"; result["label"] = "بيانات غير كافية"; return result
-    w = df.tail(max(lookback, 10)).copy(); l = w.iloc[-1]
-    atr = safe_float(l.get("atr"), 0.0)
-    if not atr or atr <= 0: result["state"] = "INSUFFICIENT_DATA"; result["label"] = "ATR غير متاح"; return result
-    # Recent sweep / displacement flags (separate events are evaluated in sequence).
-    bull_sweep = w.get("liquidity_sweep_bullish", pd.Series(False,index=w.index)).tail(8).any()
-    bear_sweep = w.get("liquidity_sweep_bearish", pd.Series(False,index=w.index)).tail(8).any()
-    bull_disp = ((w["close"] > w["open"]) & ((w["close"]-w["open"]).abs() >= 1.2*w["atr"])).tail(6).any()
-    bear_disp = ((w["close"] < w["open"]) & ((w["close"]-w["open"]).abs() >= 1.2*w["atr"])).tail(6).any()
-    # Select direction using the most recent relevant event.
-    ev=[]
-    for ix,row in w.tail(10).iterrows():
-        if safe_bool(row.get("liquidity_sweep_bullish")): ev.append((ix,"BUY"))
-        if safe_bool(row.get("liquidity_sweep_bearish")): ev.append((ix,"SELL"))
-    direction = ev[-1][1] if ev else ("SELL" if bear_disp and not bull_disp else "BUY" if bull_disp and not bear_disp else "NEUTRAL")
-    result["direction"] = direction
-    if direction == "NEUTRAL": result["state"]="NO_SETUP"; result["label"]="لا يوجد Sweep/Displacement اتجاهي واضح"; return result
-    result["sweep"] = bool(bull_sweep if direction=="BUY" else bear_sweep)
-    result["displacement"] = bool(bull_disp if direction=="BUY" else bear_disp)
-    # Find recent FVG in the setup direction, preferring the most recent unmitigated zone.
-    lo_col,hi_col,flag = (("fvg_bull_low","fvg_bull_high","fvg_bullish") if direction=="BUY" else ("fvg_bear_low","fvg_bear_high","fvg_bearish"))
+        result.update(state="INSUFFICIENT_DATA", label="بيانات غير كافية"); return result
+    w = df.tail(max(int(lookback), 10)).copy().reset_index(drop=False).rename(columns={"index":"_event_time"})
+    last = w.iloc[-1]
+    atr = safe_float(last.get("atr"), 0.0)
+    if not atr or atr <= 0:
+        result.update(state="INSUFFICIENT_DATA", label="ATR غير متاح"); return result
+    events=[]
+    for i,row in w.iterrows():
+        if safe_bool(row.get("liquidity_sweep_bullish")): events.append((i,"BUY","SWEEP"))
+        if safe_bool(row.get("liquidity_sweep_bearish")): events.append((i,"SELL","SWEEP"))
+        body=abs(safe_float(row.get("close"),0)-safe_float(row.get("open"),0))
+        row_atr=safe_float(row.get("atr"),atr)
+        if row_atr>0 and body>=1.2*row_atr:
+            if row.get("close",0)>row.get("open",0): events.append((i,"BUY","DISPLACEMENT"))
+            elif row.get("close",0)<row.get("open",0): events.append((i,"SELL","DISPLACEMENT"))
+    # Choose the latest sweep and only accept later, same-direction events.
+    sweeps=[e for e in events if e[2]=="SWEEP"]
+    if not sweeps:
+        result.update(state="WAITING_FOR_SWEEP",label="انتظار سحب السيولة"); return result
+    si, direction, _=sweeps[-1]
+    result["direction"]=direction; result["sweep"]=True
+    result["event_indices"]["sweep"]=si
+    disp=[e for e in events if e[1]==direction and e[2]=="DISPLACEMENT" and e[0]>si]
+    if not disp:
+        result.update(state="WAITING_FOR_DISPLACEMENT",label="Sweep مرصود — انتظار Displacement لاحق",details=[f"Sweep index: {si}"]); return result
+    di=disp[-1][0]; result["displacement"]=True; result["event_indices"]["displacement"]=di
+    lo_col,hi_col,flag=(("fvg_bull_low","fvg_bull_high","fvg_bullish") if direction=="BUY" else ("fvg_bear_low","fvg_bear_high","fvg_bearish"))
     zones=[]
     if flag in w.columns and lo_col in w.columns and hi_col in w.columns:
-        for ix in w.index[w[flag].fillna(False)]:
-            lo=safe_float(w.loc[ix,lo_col],np.nan); hi=safe_float(w.loc[ix,hi_col],np.nan)
-            if np.isfinite(lo) and np.isfinite(hi) and hi>lo: zones.append((ix,lo,hi))
-    if zones:
-        _,zlo,zhi=zones[-1]; result["fvg"]=True; result["zone_low"]=zlo; result["zone_high"]=zhi
-        price=safe_float(l.get("close"),0); result["mitigation"]=(zlo<=price<=zhi)
-        result["rejection"]=(result["mitigation"] and ((direction=="BUY" and l["close"]>l["open"] and l["close"]>zlo) or (direction=="SELL" and l["close"]<l["open"] and l["close"]<zhi)))
-    # Candidate liquidity target: recent swing opposite side.
+        for zi in range(di+1,len(w)):
+            row=w.iloc[zi]
+            if safe_bool(row.get(flag)):
+                lo=safe_float(row.get(lo_col),np.nan); hi=safe_float(row.get(hi_col),np.nan)
+                if np.isfinite(lo) and np.isfinite(hi) and hi>lo: zones.append((zi,lo,hi))
+    if not zones:
+        result.update(state="WAITING_FOR_FVG",label="Displacement مرصود — انتظار FVG لاحقة"); return result
+    fi,zlo,zhi=zones[-1]; result.update(fvg=True,zone_low=zlo,zone_high=zhi); result["event_indices"]["fvg"]=fi
+    # Mitigation must happen on a bar after FVG creation; current close must be inside zone.
+    mitigations=[i for i in range(fi+1,len(w)) if safe_float(w.iloc[i].get("low"),np.inf)<=zhi and safe_float(w.iloc[i].get("high"),-np.inf)>=zlo]
+    if not mitigations:
+        result.update(state="WAITING_FOR_RETRACEMENT",label="انتظار عودة السعر للـ FVG بعد تكوينها"); return result
+    mi=mitigations[-1]; result["mitigation"]=True; result["event_indices"]["mitigation"]=mi
+    c=safe_float(last.get("close"),0); o=safe_float(last.get("open"),0)
+    # Confirm on the latest candle only, and only if it revisits the zone and closes directionally away.
+    touched=safe_float(last.get("low"),np.inf)<=zhi and safe_float(last.get("high"),-np.inf)>=zlo
+    result["rejection"]=bool(touched and ((direction=="BUY" and c>o and c>zhi) or (direction=="SELL" and c<o and c<zlo)))
+    if result["rejection"]: result["event_indices"]["rejection"]=len(w)-1
     target_col="swing_high_price" if direction=="BUY" else "swing_low_price"
     if target_col in w.columns:
         vals=w[target_col].dropna(); result["target"]=safe_float(vals.iloc[-1],None) if len(vals) else None
-    if not result["sweep"]: state="WAITING_FOR_SWEEP"; label="انتظار سحب السيولة"
-    elif not result["displacement"]: state="WAITING_FOR_DISPLACEMENT"; label="Sweep مرصود — انتظار حركة قوية"
-    elif not result["fvg"]: state="WAITING_FOR_FVG"; label="حركة قوية — انتظار FVG"
-    elif not result["mitigation"]: state="WAITING_FOR_RETRACEMENT"; label="انتظار عودة السعر إلى FVG"
-    elif not result["rejection"]: state="WAITING_FOR_CONFIRMATION"; label="السعر داخل FVG — انتظار رفض/تأكيد"
-    else: state="ENTRY_CONFIRMED"; label="تأكيد مبدئي للنموذج — تحقق من شروط التنفيذ والمخاطر"
-    result["state"]=state; result["label"]=label
-    result["details"]=[f"الاتجاه: {direction}",f"Sweep: {'نعم' if result['sweep'] else 'لا'}",f"Displacement: {'نعم' if result['displacement'] else 'لا'}",f"FVG: {'نعم' if result['fvg'] else 'لا'}",f"Mitigation: {'نعم' if result['mitigation'] else 'لا'}",f"Rejection: {'نعم' if result['rejection'] else 'لا'}"]
+    if not result["rejection"]: state="WAITING_FOR_CONFIRMATION"; label="المنطقة لُمست — انتظار إغلاق رفض واضح خارجها"
+    else: state="ENTRY_CONFIRMED"; label="تسلسل SMC مكتمل زمنيًا — راجع بقية شروط التنفيذ"
+    result.update(state=state,label=label)
+    result["details"]=[f"الاتجاه: {direction}",f"Sweep index: {si}",f"Displacement index: {di}",f"FVG index: {fi}",f"Mitigation index: {mi}",f"Rejection: {'نعم' if result['rejection'] else 'لا'}"]
     return result
-
 
 
 
@@ -4891,7 +4906,8 @@ def render_smc_visual_setup(df, setup=None, pair_name=""):
     setup = setup or {}
     zl = safe_float(setup.get("zone_low"), np.nan); zh = safe_float(setup.get("zone_high"), np.nan)
     if np.isfinite(zl) and np.isfinite(zh) and zh > zl:
-        fig.add_shape(type="rect", x0=d.index[-1], x1=d.index[-1], y0=zl, y1=zh,
+        x_end = d.index[-1] + (d.index[-1] - d.index[-2]) if len(d.index) > 1 else d.index[-1]
+        fig.add_shape(type="rect", x0=d.index[-2] if len(d.index) > 1 else d.index[-1], x1=x_end, y0=zl, y1=zh,
                       fillcolor="rgba(220,170,45,0.24)", line=dict(color="#D5AF37", dash="dash"))
         fig.add_trace(go.Scatter(x=[d.index[-1]], y=[zh], mode="markers", marker=dict(size=8, color="#D5AF37"),
             name="Current Setup FVG", hovertemplate=f"Setup FVG<br>Low: {zl:.5f}<br>High: {zh:.5f}<extra></extra>"))
