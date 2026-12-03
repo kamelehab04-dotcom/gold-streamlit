@@ -76,7 +76,7 @@ warnings.filterwarnings("ignore", message=".*Expecting value.*")
 
 
 
-APP_VERSION = "v2018.0+ENTRY-INTELLIGENCE-REPAIR"
+APP_VERSION = "v2018.1+MTF-DIRECTION-GUARD"
 
 
 
@@ -1610,6 +1610,35 @@ def get_mtf_analysis(symbol, pair_name=None):
     return fi, cf, rs
 
 
+def mtf_directional_guard(direction, mtf_details, smc_setup=None, pa_result=None):
+    """Block signals against aligned H4/H1/M15 structure unless reversal is confirmed.
+    A liquidity sweep alone is context, not reversal confirmation.
+    """
+    if direction not in ("BUY", "SELL"):
+        return True, "لا يوجد اتجاه مرشح"
+    details = mtf_details or {}
+    required = ("4H", "1H", "15M")
+    available = {tf: details.get(tf, {}) for tf in required}
+    missing = [tf for tf, item in available.items() if not item.get("available")]
+    if missing:
+        return True, "MTF DATA_PARTIAL: " + ", ".join(missing) + " — لا يتم فرض رفض بسبب بيانات ناقصة"
+    opposite = "BEARISH" if direction == "BUY" else "BULLISH"
+    aligned_opposite = [tf for tf, item in available.items() if item.get("bias") == opposite]
+    if len(aligned_opposite) < 3:
+        return True, "MTF لا يظهر تعارضًا كاملًا بين H4/H1/M15"
+    smc = smc_setup or {}
+    pa = pa_result or {}
+    reversal_confirmed = (
+        smc.get("direction") == direction
+        and smc.get("state") == "ENTRY_CONFIRMED"
+        and all(bool(smc.get(k)) for k in ("sweep", "displacement", "fvg", "mitigation", "rejection"))
+        and pa.get("direction") == direction
+    )
+    if reversal_confirmed:
+        return True, "استثناء انعكاس: SMC مكتمل وPrice Action يؤكد الاتجاه رغم تعارض HTF"
+    names = "/".join(aligned_opposite)
+    return False, (f"{direction} WAIT: اتجاه H4/H1/M15 متوافق عكس الإشارة ({names})؛ "
+                   "Sweep وحده لا يثبت انعكاسًا — انتظر Displacement ثم BOS/MSS وRetest")
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -3537,6 +3566,12 @@ def generate_signal(df, current_price, pair_name, symbol,
                 sp.append(("شمعة ضد", PENALTY_WEAK_CANDLE))
     if mc and signal in ("BUY","SELL"): sp.append(("MSS Conflict", 8))
     cand = signal if signal in ("BUY","SELL") else ("BUY" if buy > sell else "SELL")
+    mtf_guard_pass, mtf_guard_message = mtf_directional_guard(
+        cand, mtfd, smc_setup=smc_setup, pa_result=pa_result)
+    if signal in ("BUY", "SELL") and not mtf_guard_pass:
+        signal = "WAIT"
+        conf = 0.0
+        br_ = mtf_guard_message
     entry_checklist = entry_checklist_engine(df, cand, pa_result, smc_setup, mtf, wk)
     if signal in ("BUY","SELL") and not entry_checklist.get("passed",False):
         signal = "WAIT"; conf = 0.0
@@ -3545,7 +3580,9 @@ def generate_signal(df, current_price, pair_name, symbol,
     if signal in ("BUY","SELL") and not rok: signal = "WAIT"; conf = 0
     pil = sc["pillars"]; wc = weighted_confluence(pil, cand)
     co, cs, cr, cbl = confirmation_gate(df, cand, pil, sc["regime"], mtf, mtfc, profile, wk)
-    flt = {}; flt["MSS Conflict"] = {"pass": not mc,
+    flt = {}
+    flt["MTF Directional Guard"] = {"pass": mtf_guard_pass, "msg": mtf_guard_message}
+    flt["MSS Conflict"] = {"pass": not mc,
         "msg": "MSS معاكس" if mc else "MSS متوافق"}
     ap = True; br_ = ""
     flt["Entry Checklist"] = {"pass": entry_checklist.get("passed",False),
