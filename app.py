@@ -29,9 +29,9 @@ MIN_RR = 1.5
 
 # ---------- data ----------
 @st.cache_data(ttl=300, show_spinner=False)
-def load(symbol):
+def load(symbol, period="180d"):
     """Closed 1h candles, indexed in New York time."""
-    df = yf.Ticker(symbol).history(period="180d", interval="1h", auto_adjust=False)
+    df = yf.Ticker(symbol).history(period=period, interval="1h", auto_adjust=False)
     if df.empty:
         return df
     df.columns = [c.lower() for c in df.columns]
@@ -63,7 +63,7 @@ def structure(df):
     """Trend (+1/-1) from breaks of structure, plus order blocks."""
     hi, lo = swings(df)
     o, h, l, c = (df[k].to_numpy() for k in ("open", "high", "low", "close"))
-    trend, last_hi, last_lo, blocks = 0, None, None, []
+    trend, last_hi, last_lo, blocks, events = 0, None, None, [], []
     hi_set, lo_set = set(hi), set(lo)
     for i in range(len(df)):
         j = i - SWING                      # swing that is confirmed now
@@ -79,6 +79,7 @@ def structure(df):
                 continue
             kind = "CHoCH" if trend == -side else "BOS"
             trend = side
+            events.append((i, side, kind))
             # last opposite candle before the break
             for k in range(i - 1, max(ref - 10, -1), -1):
                 if (c[k] - o[k]) * side < 0:
@@ -89,7 +90,7 @@ def structure(df):
                 last_hi = None
             else:
                 last_lo = None
-    return trend, blocks
+    return trend, blocks, events
 
 
 def untouched(df, zone):
@@ -117,7 +118,7 @@ def daily(df):
     day = (df.index + pd.Timedelta("7h")).date
     d = df.groupby(day).agg({"open": "first", "high": "max", "low": "min",
                              "close": "last", "volume": "sum"})
-    now_day = (pd.Timestamp.now(tz="America/New_York") + pd.Timedelta("7h")).date()
+    now_day = (df.index[-1] + pd.Timedelta("8h")).date()   # candle close + 7h
     return d[d.index < now_day]
 
 
@@ -136,8 +137,8 @@ def swept(df, side, prev_day, bars=24):
     return False
 
 
-def killzone():
-    hour = pd.Timestamp.now(tz="America/New_York").hour
+def killzone(at=None):
+    hour = (at if at is not None else pd.Timestamp.now(tz="America/New_York")).hour
     if 2 <= hour < 5:
         return "London"
     if 7 <= hour < 10:
@@ -176,14 +177,14 @@ def analyze(name, df):
     if len(df) < 300:
         return None, "not enough data"
     d = daily(df)
-    bias, _ = structure(d)
+    bias, _, _ = structure(d)
     if bias == 0:
         return None, "no daily bias"
     vp = volume_profile(df)
     if vp is None:
         return None, "no volume data"
     price, a = df.close.iat[-1], atr(df).iat[-1]
-    _, blocks = structure(df)
+    _, blocks, _ = structure(df)
     gaps = fair_value_gaps(df)
     zones = [z for z in blocks if z["side"] == bias and untouched(df, z)]
     if not zones:
@@ -192,7 +193,7 @@ def analyze(name, df):
     hi, lo = swings(df)
     range_hi, range_lo = df.high.iloc[-120:].max(), df.low.iloc[-120:].min()
     had_sweep = swept(df, bias, d.iloc[-1])
-    kz = killzone()
+    kz = killzone(df.index[-1] + pd.Timedelta("1h"))
     best = None
     for z in zones:
         entry = z["high"] if bias == 1 else z["low"]
@@ -246,6 +247,176 @@ def analyze(name, df):
         if best is None or score > best["Score"]:
             best = setup
     return (best, "ok") if best else (None, "no zone with acceptable risk/reward")
+
+
+# ---------- trend change / continuation ----------
+def rsi(close, n=14):
+    diff = close.diff()
+    up = diff.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    down = (-diff).clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    return 100 * up / (up + down)
+
+
+def adx(df, n=14):
+    """Trend strength: below about 20 the market is ranging."""
+    up, down = df.high.diff(), -df.low.diff()
+    plus = up.where((up > down) & (up > 0), 0.0)
+    minus = down.where((down > up) & (down > 0), 0.0)
+    tr = atr(df, n)
+    pdi = plus.ewm(alpha=1 / n, adjust=False).mean() / tr
+    mdi = minus.ewm(alpha=1 / n, adjust=False).mean() / tr
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi)
+    return dx.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def four_hour(df):
+    h4 = df.resample("4h", offset="1h").agg(
+        {"open": "first", "high": "max", "low": "min",
+         "close": "last", "volume": "sum"}).dropna()
+    now = pd.Timestamp.now(tz="America/New_York")
+    return h4[h4.index + pd.Timedelta("4h") <= now]
+
+
+def trend_report(df):
+    """Structure on 1D / 4H / 1H and a plain verdict."""
+    if len(df) < 300:
+        return None
+    frames = {"يومي": daily(df), "4 ساعات": four_hour(df), "ساعة": df}
+    state = {}
+    for label, f in frames.items():
+        trend, _, events = structure(f)
+        state[label] = (trend, events[-1][2] if events else None)
+    (d, d_kind), (h4, h4_kind), (h1, _) = state.values()
+    strength = adx(frames["4 ساعات"]).iat[-1]
+    if d == 0:
+        verdict, tone = "الاتجاه غير واضح", "flat"
+    elif d_kind == "CHoCH":
+        verdict, tone = "الاتجاه اليومي اتغير حديثاً", "warn"
+    elif h4 == -d:
+        verdict, tone = (("تحذير: تغير محتمل", "warn") if h4_kind == "CHoCH"
+                         else ("تصحيح عكس الاتجاه", "warn"))
+    elif strength < 20:
+        verdict, tone = "تذبذب (اتجاه ضعيف)", "flat"
+    elif h1 == d:
+        verdict, tone = "استمرار الاتجاه", "go"
+    else:
+        verdict, tone = "تصحيح مؤقت على الساعة", "flat"
+    return {"state": state, "verdict": verdict, "tone": tone, "adx": strength,
+            "rsi": rsi(df.close).iat[-1]}
+
+
+def trend_card(name, r):
+    arrows = {1: ("▲ صاعد", "up"), -1: ("▼ هابط", "down"), 0: ("— محايد", "")}
+    rows = "".join(
+        f'<div class="lvl"><span>{label} <small>{kind or ""}</small></span>'
+        f'<span class="{arrows[t][1]}">{arrows[t][0]}</span></div>'
+        for label, (t, kind) in r["state"].items())
+    color = {"go": "#35c2a1", "warn": "#f2b84b", "flat": "#48627e"}[r["tone"]]
+    return (f'<div class="card" style="border-color:{color}"><div class="row">'
+            f'<b>{name}</b><span class="chip">{r["verdict"]}</span></div>{rows}'
+            f'<div class="row"><span>قوة الاتجاه ADX: {r["adx"]:.0f}</span>'
+            f'<span>RSI: {r["rsi"]:.0f}</span></div></div>')
+
+
+# ---------- backtest ----------
+EXPIRY, MAX_HOLD, STEP = 24, 120, 4     # candles
+
+
+def simulate(x, future, cost_pct):
+    """Play one limit order forward. Returns (R or None, candles used)."""
+    side = 1 if x["Side"] == "Buy limit" else -1
+    entry, stop, target = x["Entry"], x["Stop"], x["TP1"]
+    fill, held = None, 0
+    for n, c in enumerate(future.itertuples(), 1):
+        worst, best = (c.low, c.high) if side == 1 else (c.high, c.low)
+        just_filled = False
+        if fill is None:
+            if (worst - entry) * side <= 0:
+                fill = c.open if (c.open - entry) * side < 0 else entry
+                just_filled = True
+            elif (best - target) * side >= 0 or n >= EXPIRY:
+                return None, n                      # cancelled, never filled
+            else:
+                continue
+        held += 1
+        out = None
+        if (worst - stop) * side <= 0:              # stop first if both touched
+            out = c.open if not just_filled and (c.open - stop) * side < 0 else stop
+        elif not just_filled and (best - target) * side >= 0:
+            out = target
+        elif held >= MAX_HOLD:
+            out = c.close
+        if out is not None:
+            cost = fill * cost_pct / 100
+            return ((out - fill) * side - cost) / abs(entry - stop), n
+    return None, len(future)                        # still open: not counted
+
+
+def backtest(name, df, days, min_score, cost_pct, progress=None):
+    """Replay the live scanner; each decision sees only closed candles."""
+    start = max(df.index[-1] - pd.Timedelta(days=days), df.index[0] + pd.Timedelta("180d"))
+    i = first = df.index.searchsorted(start)
+    trades = []
+    while i < len(df) - 1:
+        now = df.index[i]
+        seen = df.iloc[df.index.searchsorted(now - pd.Timedelta("180d")):i + 1]
+        x, _ = analyze(name, seen)
+        step = STEP
+        if x and x["Score"] >= min_score:
+            r, used = simulate(x, df.iloc[i + 1:], cost_pct)
+            step = used                             # one order at a time
+            if r is not None:
+                trades.append({"time": now, "side": x["Side"], "score": x["Score"], "R": r,
+                               **{k: ok for k, (_, ok) in x["checks"].items()}})
+        i += max(step, 1)
+        if progress:
+            progress.progress(min((i - first) / max(len(df) - first, 1), 1.0))
+    return pd.DataFrame(trades)
+
+
+def backtest_ui():
+    with st.expander("اختبار تاريخي (Backtest)"):
+        a, b, c, d = st.columns(4)
+        name = a.selectbox("السوق", list(MARKETS), key="bt_market")
+        days = b.selectbox("المدة (يوم)", [90, 180, 365])
+        min_score = c.number_input("أقل تقييم للصفقة", 0, 100, 50, 5)
+        cost = d.number_input("السبريد والانزلاق %", 0.0, 1.0, 0.02, 0.01)
+        if st.button("ابدأ الاختبار"):
+            try:
+                df = load(MARKETS[name], "730d")
+                if df.empty or df.index[-1] - df.index[0] < pd.Timedelta("200d"):
+                    st.error("البيانات التاريخية غير كافية لهذا السوق.")
+                    return
+                bar = st.progress(0.0)
+                st.session_state.bt = (name, days, backtest(name, df, days, min_score, cost, bar))
+                bar.empty()
+            except Exception as e:
+                st.error(f"الاختبار فشل: {e}")
+        if "bt" not in st.session_state:
+            return
+        name, days, t = st.session_state.bt
+        st.write(f"**{name}** خلال {days} يوم")
+        if t.empty:
+            st.info("مفيش صفقات اتفعلت بالشروط دي.")
+            return
+        equity = t.R.cumsum()
+        drawdown = (equity.cummax().clip(lower=0) - equity).max()
+        gains, losses = t.R[t.R > 0].sum(), -t.R[t.R < 0].sum()
+        m = st.columns(5)
+        m[0].metric("عدد الصفقات", len(t))
+        m[1].metric("نسبة الرابحة", f"{(t.R > 0).mean():.0%}")
+        m[2].metric("الإجمالي (R)", f"{t.R.sum():+.1f}")
+        m[3].metric("Profit factor", f"{gains / losses:.2f}" if losses else "-")
+        m[4].metric("أقصى تراجع (R)", f"{drawdown:.1f}")
+        if len(t) < 30:
+            st.warning("أقل من 30 صفقة: العينة صغيرة ومش كفاية للحكم.")
+        st.line_chart(pd.Series(equity.values, name="R"))
+        rows = [{"الشرط": k,
+                 "متوسط R لما يتحقق": t.R[t[k]].mean(), "صفقاته": int(t[k].sum()),
+                 "متوسط R لما يغيب": t.R[~t[k]].mean(), "صفقات غيابه": int((~t[k]).sum())}
+                for k in t.columns[4:]]
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
+        st.download_button("تحميل الصفقات CSV", t.to_csv(index=False).encode("utf-8-sig"), "backtest.csv")
 
 
 # ---------- UI ----------
@@ -304,6 +475,9 @@ def chart(x, df):
     fig = go.Figure(go.Candlestick(
         x=when, open=d.open, high=d.high, low=d.low, close=d.close,
         increasing_line_color="#35c2a1", decreasing_line_color="#f0706a", name=x["Market"]))
+    for n, color in ((50, "#5aa9ff"), (200, "#d98cff")):
+        ema = df.close.ewm(span=n, adjust=False).mean().iloc[-160:]
+        fig.add_scatter(x=when, y=ema, line=dict(color=color, width=1), name=f"EMA {n}")
     fig.add_hrect(y0=x["low"], y1=x["high"], fillcolor="#f2b84b", opacity=0.18, line_width=0)
     for label, key, color, dash in (
             ("Entry", "Entry", "#f2b84b", "solid"), ("Stop", "Stop", "#f0706a", "solid"),
@@ -314,7 +488,7 @@ def chart(x, df):
             fig.add_hline(y=x[key], line_color=color, line_dash=dash,
                           annotation_text=f"{label} {fmt(x[key])}")
     fig.update_layout(template="plotly_dark", paper_bgcolor="#10243a",
-                      plot_bgcolor="#10243a", height=520, showlegend=False,
+                      plot_bgcolor="#10243a", height=520, showlegend=True, legend=dict(orientation="h"),
                       margin=dict(l=10, r=10, t=20, b=10),
                       xaxis=dict(type="category", nticks=8, rangeslider_visible=False))
     st.plotly_chart(fig, width="stretch")
@@ -343,6 +517,7 @@ def main():
     st.markdown(CSS, unsafe_allow_html=True)
     html('<div class="head"><h1>ماسح الصفقات</h1><p>SMC و ICT و Volume Profile على '
          f'شموع الساعة المقفولة. Killzone الآن: {killzone() or "لا يوجد"}</p></div>')
+    backtest_ui()
     with st.expander("الإعدادات"):
         names = st.multiselect("الأسواق", list(MARKETS), default=list(MARKETS))
         min_score = st.slider("أقل تقييم", 0, 100, 50, 5)
@@ -367,6 +542,16 @@ def main():
     st.subheader("الأسعار")
     html(f'<div class="board">{ticks}</div>')
 
+    reports = {n: r for n, df in data.items() if (r := trend_report(df))}
+    st.subheader("حالة الاتجاه")
+    wanted = st.radio("اعرض", ["الكل", "استمرار", "تغير أو تحذير"], horizontal=True)
+    tones = {"الكل": {"go", "warn", "flat"}, "استمرار": {"go"}, "تغير أو تحذير": {"warn"}}
+    cards = "".join(trend_card(n, r) for n, r in reports.items() if r["tone"] in tones[wanted])
+    if cards:
+        html(f'<div class="cards">{cards}</div>')
+    else:
+        st.info("مفيش أسواق بالحالة دي دلوقتي.")
+
     good = [x for x in setups if x["Score"] >= min_score]
     st.subheader(f"الصفقات ({len(good)})")
     if good:
@@ -377,6 +562,7 @@ def main():
         chips = "".join(f'<span class="chip {"" if ok else "off"}">{"✓" if ok else "✗"} {k} ({pts})</span>'
                         for k, (pts, ok) in x["checks"].items())
         html(f'<div class="card {"buy" if x["Side"] == "Buy limit" else "sell"}">'
+             f'<b>الاتجاه: {reports[name]["verdict"] if name in reports else "-"}</b><br>'
              f'<b>منطقة الأوردر بلوك ({x["kind"]}): </b>'
              f'<span dir="ltr">{fmt(x["low"])} - {fmt(x["high"])}</span><br>{chips}</div>')
         chart(x, data[name])
