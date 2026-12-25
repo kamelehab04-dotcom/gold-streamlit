@@ -3,7 +3,8 @@
 Install:  pip install streamlit yfinance pandas numpy
 Run:      streamlit run smc_ict_vp_scanner.py
 
-Uses futures (and crypto) because Yahoo spot forex has no volume.
+Spot forex has no volume on Yahoo, so its profile is time-at-price
+(how long price stayed at each level). Other markets use real volume.
 Analysis only: the score is a checklist, not a win probability.
 """
 import numpy as np
@@ -11,9 +12,11 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-MARKETS = {
-    "Gold (GC)": "GC=F", "Silver (SI)": "SI=F", "Euro (6E)": "6E=F",
-    "Pound (6B)": "6B=F", "Aussie (6A)": "6A=F", "Nasdaq (NQ)": "NQ=F",
+PAIRS = ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD",
+         "USD/CAD", "NZD/USD", "EUR/JPY", "GBP/JPY", "EUR/GBP"]
+MARKETS = {p: p.replace("/", "") + "=X" for p in PAIRS}
+MARKETS |= {
+    "Gold (GC)": "GC=F", "Silver (SI)": "SI=F", "Nasdaq (NQ)": "NQ=F",
     "S&P 500 (ES)": "ES=F", "Bitcoin": "BTC-USD", "Ethereum": "ETH-USD",
 }
 SWING = 3              # bars on each side that confirm a swing
@@ -33,6 +36,8 @@ def load(symbol):
     df.columns = [c.lower() for c in df.columns]
     df = df[["open", "high", "low", "close", "volume"]].dropna()
     df.index = df.index.tz_convert("America/New_York")
+    if symbol.endswith("=X"):
+        df["volume"] = 1.0             # time-at-price profile
     now = pd.Timestamp.now(tz="America/New_York")
     return df[df.index + pd.Timedelta("1h") <= now]
 
@@ -248,7 +253,8 @@ def main():
         chosen = st.multiselect("Markets", list(MARKETS), default=list(MARKETS))
         min_score = st.slider("Minimum score", 0, 100, 50, 5)
     st.caption(f"Killzone now: {killzone() or 'none'}. Closed 1h candles, "
-               "daily bias. Prices are futures/crypto, not your broker's spot.")
+               "daily bias. Forex is spot (time-based profile); "
+               "gold, silver and indices are futures.")
     if not st.button("Scan markets", type="primary"):
         return
 
