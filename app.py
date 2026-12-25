@@ -421,6 +421,8 @@ def backtest_ui():
 
 # ---------- 15m scalping: sweep > structure shift > FVG ----------
 Q_EXPIRY, Q_HOLD, MAX_STOP_PIPS = 8, 48, 25
+CRYPTO = ["Bitcoin", "Ethereum"]
+MAX_CRYPTO_STOP = 0.025                 # 2.5% of price
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -439,9 +441,10 @@ def pip_size(name):
     return 0.01 if "JPY" in name else 0.0001
 
 
-def scalp_signals(name, df, spread, min_stop, rr):
+def scalp_signals(name, df, spread, min_stop, rr, crypto_cost=0.05):
     """Every setup in the data. Each one uses only candles up to its own time."""
-    pip = pip_size(name)
+    crypto = name in CRYPTO
+    pip = 0 if crypto else pip_size(name)
     floor = max(min_stop, spread * 10) * pip          # cost <= 10% of risk
     h1 = df.resample("1h").agg({"open": "first", "high": "max",
                                 "low": "min", "close": "last"}).dropna()
@@ -467,29 +470,34 @@ def scalp_signals(name, df, spread, min_stop, rr):
             gaps = [g for g in range(j + 2, i + 1) if lo[g] > hi[g - 2]]
             if first_break and gaps:
                 entry = lo[gaps[-1]]
+                price, cap = abs(entry), MAX_STOP_PIPS * pip
+                if crypto:                            # measured in % of price
+                    floor, cap = crypto_cost / 10 * price, MAX_CRYPTO_STOP * price
                 risk = max(entry - (lo[j:i + 1].min() - pip), floor)
-                if risk <= MAX_STOP_PIPS * pip and cl[i] > entry:
+                if risk <= cap and cl[i] > entry:
                     out.append({"i": i, "Market": name, "time": close_time,
                                 "Side": "Buy limit" if bias == 1 else "Sell limit",
                                 "Entry": entry * bias,
                                 "Stop": (entry - risk) * bias,
                                 "TP1": (entry + rr * risk) * bias,
-                                "pips": risk / pip})
+                                "pips": np.nan if crypto else risk / pip,
+                                "stop_pct": risk / price * 100})
             break
     return out
 
 
-def scalp_backtest(name, df, spread, min_stop, rr):
+def scalp_backtest(name, df, spread, min_stop, rr, crypto_cost=0.05):
     trades, free_at = [], 0
-    for x in scalp_signals(name, df, spread, min_stop, rr):
+    for x in scalp_signals(name, df, spread, min_stop, rr, crypto_cost):
         if x["i"] < free_at:
             continue
-        cost = spread * pip_size(name) / abs(x["Entry"]) * 100
+        cost = (crypto_cost if name in CRYPTO
+                else spread * pip_size(name) / abs(x["Entry"]) * 100)
         r, used = simulate(x, df.iloc[x["i"] + 1:], cost, Q_EXPIRY, Q_HOLD)
         free_at = x["i"] + used
         if r is not None:
             trades.append({"time": x["time"], "Market": name, "side": x["Side"],
-                           "stop_pips": round(x["pips"], 1), "R": r})
+                           "stop_pct": round(x["stop_pct"], 3), "R": r})
     return trades
 
 
@@ -522,11 +530,12 @@ def stats(t):
 
 
 def scalp_ui():
-    pairs = st.multiselect("الأزواج", PAIRS, default=PAIRS, key="q_pairs")
+    pairs = st.multiselect("الأزواج", PAIRS + CRYPTO, default=PAIRS + CRYPTO, key="q_all")
     a, b, c = st.columns(3)
     spread = a.number_input("السبريد (نقطة)", 0.0, 10.0, 1.0, 0.1)
     min_stop = b.number_input("أقل وقف (نقطة)", 5, 25, 10)
     rr = c.number_input("الهدف (R)", 1.0, 5.0, 2.0, 0.5)
+    crypto_cost = st.number_input("تكلفة الكريبتو % (دخول وخروج)", 0.0, 1.0, 0.05, 0.01)
     a, b = st.columns(2)
     balance = a.number_input("رأس المال $", 50, 10_000_000, 1000, 50)
     risk_pct = b.number_input("المخاطرة %", 0.1, 5.0, 1.0, 0.1)
@@ -541,16 +550,21 @@ def scalp_ui():
         try:
             df = load15(MARKETS[name])
             if live:
-                for x in scalp_signals(name, df, spread, min_stop, rr)[-3:]:
+                for x in scalp_signals(name, df, spread, min_stop, rr, crypto_cost)[-3:]:
                     if still_pending(x, df):
-                        lot = balance * risk_pct / 100 / (x["pips"] * usd_per_pip(name))
-                        lot = np.floor(lot * 100) / 100
+                        money = balance * risk_pct / 100
+                        if name in CRYPTO:            # size in coins
+                            lot = np.floor(money / abs(x["Entry"] - x["Stop"]) * 10_000) / 10_000
+                            minimum, distance = 0.0001, f'{x["stop_pct"]:.2f}%'
+                        else:
+                            lot = np.floor(money / (x["pips"] * usd_per_pip(name)) * 100) / 100
+                            minimum, distance = 0.01, f'{x["pips"]:.1f} نقطة'
                         rows.append({"الزوج": name, "النوع": x["Side"],
                                      "الدخول": f'{x["Entry"]:.5g}', "الوقف": f'{x["Stop"]:.5g}',
-                                     "الهدف": f'{x["TP1"]:.5g}', "الوقف (نقطة)": round(x["pips"], 1),
-                                     "اللوت": lot if lot >= 0.01 else "المخاطرة أصغر من أقل لوت"})
+                                     "الهدف": f'{x["TP1"]:.5g}', "مسافة الوقف": distance,
+                                     "الحجم (لوت / عملة)": lot if lot >= minimum else "المخاطرة أصغر من أقل لوت"})
             else:
-                rows += scalp_backtest(name, df, spread, min_stop, rr)
+                rows += scalp_backtest(name, df, spread, min_stop, rr, crypto_cost)
         except Exception as e:
             errors.append(f"{name}: {e}")
         bar.progress(n / len(pairs), text=name)
