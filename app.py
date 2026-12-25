@@ -1,6 +1,6 @@
 """SMC + ICT + Volume Profile trade scanner.
 
-Install:  pip install streamlit yfinance pandas numpy
+Install:  pip install streamlit yfinance pandas numpy plotly
 Run:      streamlit run smc_ict_vp_scanner.py
 
 Spot forex has no volume on Yahoo, so its profile is time-at-price
@@ -9,6 +9,7 @@ Analysis only: the score is a checklist, not a win probability.
 """
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
@@ -238,6 +239,8 @@ def analyze(name, df):
             "R:R": round(abs(targets[0] - entry) / risk, 2),
             "Why": ", ".join([z["kind"] + " OB"] +
                              [k for k, (_, ok) in checks.items() if ok]),
+            "checks": {k: (pts, bool(ok)) for k, (pts, ok) in checks.items()},
+            "kind": z["kind"], "low": z["low"], "high": z["high"],
             "POC": vp["poc"], "VAH": vp["vah"], "VAL": vp["val"],
         }
         if best is None or score > best["Score"]:
@@ -246,43 +249,146 @@ def analyze(name, df):
 
 
 # ---------- UI ----------
-def main():
-    st.set_page_config(page_title="SMC / ICT / VP Scanner", layout="wide")
-    st.title("SMC · ICT · Volume Profile scanner")
-    with st.sidebar:
-        chosen = st.multiselect("Markets", list(MARKETS), default=list(MARKETS))
-        min_score = st.slider("Minimum score", 0, 100, 50, 5)
-    st.caption(f"Killzone now: {killzone() or 'none'}. Closed 1h candles, "
-               "daily bias. Forex is spot (time-based profile); "
-               "gold, silver and indices are futures.")
-    if not st.button("Scan markets", type="primary"):
-        return
+CSS = """<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap');
+.bp{direction:rtl;font-family:'IBM Plex Sans Arabic',Tahoma,sans-serif;color:#eaf1f8}
+.head{background:#10243a;border-radius:18px;padding:22px 26px;margin-bottom:14px}
+.head h1{margin:0;font-size:1.7rem;color:#eaf1f8;padding:0}
+.head p{margin:6px 0 0;color:#a9bdd1}
+.board{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:8px 0 18px}
+.tick{background:#17314c;border-radius:10px;padding:9px 12px}
+.tick b{display:block;font-size:1.1rem;direction:ltr;text-align:right}
+.tick span{font-size:.8rem;color:#a9bdd1}
+.up{color:#4fd1b0!important}.down{color:#ff8a82!important}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px}
+.card{background:#10243a;border-radius:16px;padding:16px 18px;border-top:4px solid}
+.buy{border-color:#35c2a1}.sell{border-color:#f0706a}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.score{height:6px;background:#27435f;border-radius:6px;margin:10px 0 14px}
+.score i{display:block;height:6px;border-radius:6px;background:#f2b84b}
+.lvl{display:flex;justify-content:space-between;padding:6px 10px;margin:3px 0;border-radius:8px;background:#17314c}
+.lvl b{direction:ltr}
+.lvl.entry{background:#f2b84b;color:#10243a}
+.chip{display:inline-block;padding:3px 10px;margin:3px;border-radius:20px;background:#27435f;font-size:.8rem}
+.chip.off{background:transparent;border:1px dashed #48627e;color:#8ea3b9}
+</style>"""
 
-    setups, skipped = [], []
-    for name in chosen:
+
+def fmt(x):
+    return "-" if pd.isna(x) else f"{x:,.6g}"
+
+
+def html(body):
+    st.markdown(f'<div class="bp">{body}</div>', unsafe_allow_html=True)
+
+
+def card(x):
+    buy = x["Side"] == "Buy limit"
+    rows = [("الهدف الثاني", x["TP2"], ""), ("الهدف الأول", x["TP1"], ""),
+            ("السعر الحالي", x["Price"], ""), ("الدخول", x["Entry"], "entry"),
+            ("وقف الخسارة", x["Stop"], "")]
+    rows = sorted([r for r in rows if not pd.isna(r[1])], key=lambda r: -r[1])
+    ladder = "".join(f'<div class="lvl {c}"><span>{n}</span><b>{fmt(v)}</b></div>'
+                     for n, v, c in rows)
+    return (f'<div class="card {"buy" if buy else "sell"}"><div class="row">'
+            f'<h3 style="margin:0;padding:0;color:#eaf1f8">{x["Market"]}</h3>'
+            f'<b class="{"up" if buy else "down"}">{"شراء معلّق" if buy else "بيع معلّق"}</b></div>'
+            f'<div class="row"><span>التقييم {x["Score"]}/100</span>'
+            f'<span>العائد للمخاطرة 1:{x["R:R"]:.2f}</span></div>'
+            f'<div class="score"><i style="width:{x["Score"]}%"></i></div>{ladder}</div>')
+
+
+def chart(x, df):
+    d = df.iloc[-160:]
+    when = d.index.strftime("%d/%m %H:%M")
+    fig = go.Figure(go.Candlestick(
+        x=when, open=d.open, high=d.high, low=d.low, close=d.close,
+        increasing_line_color="#35c2a1", decreasing_line_color="#f0706a", name=x["Market"]))
+    fig.add_hrect(y0=x["low"], y1=x["high"], fillcolor="#f2b84b", opacity=0.18, line_width=0)
+    for label, key, color, dash in (
+            ("Entry", "Entry", "#f2b84b", "solid"), ("Stop", "Stop", "#f0706a", "solid"),
+            ("TP1", "TP1", "#35c2a1", "solid"), ("TP2", "TP2", "#35c2a1", "dash"),
+            ("POC", "POC", "#8b7cf6", "dot"), ("VAH", "VAH", "#8ea3b9", "dot"),
+            ("VAL", "VAL", "#8ea3b9", "dot")):
+        if not pd.isna(x[key]):
+            fig.add_hline(y=x[key], line_color=color, line_dash=dash,
+                          annotation_text=f"{label} {fmt(x[key])}")
+    fig.update_layout(template="plotly_dark", paper_bgcolor="#10243a",
+                      plot_bgcolor="#10243a", height=520, showlegend=False,
+                      margin=dict(l=10, r=10, t=20, b=10),
+                      xaxis=dict(type="category", nticks=8, rangeslider_visible=False))
+    st.plotly_chart(fig, width="stretch")
+
+
+def scan(names):
+    setups, skipped, data = [], [], {}
+    bar = st.progress(0.0)
+    for n, name in enumerate(names, 1):
         try:
-            setup, reason = analyze(name, load(MARKETS[name]))
+            data[name] = load(MARKETS[name])
+            setup, reason = analyze(name, data[name])
         except Exception as e:
             setup, reason = None, f"error: {e}"
-        if setup and setup["Score"] >= min_score:
+        if setup:
             setups.append(setup)
         else:
-            skipped.append({"Market": name,
-                            "Reason": "score too low" if setup else reason})
+            skipped.append((name, reason))
+        bar.progress(n / len(names), text=name)
+    bar.empty()
+    return sorted(setups, key=lambda x: -x["Score"]), skipped, data
 
-    if setups:
-        table = pd.DataFrame(setups).sort_values("Score", ascending=False)
-        price_cols = ["Price", "Entry", "Stop", "TP1", "TP2", "POC", "VAH", "VAL"]
-        st.dataframe(
-            table.style.format({c: "{:,.6g}" for c in price_cols} | {"R:R": "{:.2f}"},
-                               na_rep="-"),
-            hide_index=True, width="stretch")
-        st.download_button("Download CSV", table.to_csv(index=False), "setups.csv")
+
+def main():
+    st.set_page_config(page_title="ماسح الصفقات", layout="wide")
+    st.markdown(CSS, unsafe_allow_html=True)
+    html('<div class="head"><h1>ماسح الصفقات</h1><p>SMC و ICT و Volume Profile على '
+         f'شموع الساعة المقفولة. Killzone الآن: {killzone() or "لا يوجد"}</p></div>')
+    with st.expander("الإعدادات"):
+        names = st.multiselect("الأسواق", list(MARKETS), default=list(MARKETS))
+        min_score = st.slider("أقل تقييم", 0, 100, 50, 5)
+    if st.button("افحص الأسواق", type="primary", width="stretch"):
+        st.session_state.result = scan(names)
+    if "result" not in st.session_state:
+        st.info("اضغط «افحص الأسواق» لعرض الأسعار والصفقات.")
+        return
+    setups, skipped, data = st.session_state.result
+
+    ticks = ""
+    for name, df in data.items():
+        if len(df) < 2:
+            continue
+        last, t = df.close.iat[-1], df.index[-1]
+        before = df.close[df.index <= t - pd.Timedelta("24h")]
+        ref = before.iat[-1] if len(before) else df.close.iat[0]
+        change = (last / ref - 1) * 100
+        ticks += (f'<div class="tick"><span>{name}</span><b>{fmt(last)}</b>'
+                  f'<span class="{"up" if change >= 0 else "down"}" dir="ltr">{change:+.2f}%</span>'
+                  f'<br><span>إغلاق {t + pd.Timedelta("1h"):%d/%m %H:%M} NY</span></div>')
+    st.subheader("الأسعار")
+    html(f'<div class="board">{ticks}</div>')
+
+    good = [x for x in setups if x["Score"] >= min_score]
+    st.subheader(f"الصفقات ({len(good)})")
+    if good:
+        html(f'<div class="cards">{"".join(card(x) for x in good)}</div>')
+        st.subheader("التفاصيل")
+        name = st.selectbox("اختار السوق", [x["Market"] for x in good])
+        x = next(v for v in good if v["Market"] == name)
+        chips = "".join(f'<span class="chip {"" if ok else "off"}">{"✓" if ok else "✗"} {k} ({pts})</span>'
+                        for k, (pts, ok) in x["checks"].items())
+        html(f'<div class="card {"buy" if x["Side"] == "Buy limit" else "sell"}">'
+             f'<b>منطقة الأوردر بلوك ({x["kind"]}): </b>'
+             f'<span dir="ltr">{fmt(x["low"])} - {fmt(x["high"])}</span><br>{chips}</div>')
+        chart(x, data[name])
+        table = pd.DataFrame(good).drop(columns=["checks"])
+        st.download_button("تحميل CSV", table.to_csv(index=False).encode("utf-8-sig"), "setups.csv")
     else:
-        st.info("No setups meet your rules now. Lower the minimum score or scan later.")
-    if skipped:
-        with st.expander(f"Markets without a setup ({len(skipped)})"):
-            st.dataframe(pd.DataFrame(skipped), hide_index=True)
+        st.info("مفيش صفقات بالتقييم ده دلوقتي. قلّل أقل تقييم أو افحص بعدين.")
+    low = [(x["Market"], f'التقييم {x["Score"]} أقل من المطلوب') for x in setups if x["Score"] < min_score]
+    if skipped or low:
+        with st.expander(f"أسواق من غير صفقة ({len(skipped) + len(low)})"):
+            for name, why in skipped + low:
+                st.write(f"**{name}**: {why}")
 
 
 if __name__ == "__main__":
