@@ -322,7 +322,7 @@ def trend_card(name, r):
 EXPIRY, MAX_HOLD, STEP = 24, 120, 4     # candles
 
 
-def simulate(x, future, cost_pct):
+def simulate(x, future, cost_pct, expiry=EXPIRY, max_hold=MAX_HOLD):
     """Play one limit order forward. Returns (R or None, candles used)."""
     side = 1 if x["Side"] == "Buy limit" else -1
     entry, stop, target = x["Entry"], x["Stop"], x["TP1"]
@@ -334,7 +334,7 @@ def simulate(x, future, cost_pct):
             if (worst - entry) * side <= 0:
                 fill = c.open if (c.open - entry) * side < 0 else entry
                 just_filled = True
-            elif (best - target) * side >= 0 or n >= EXPIRY:
+            elif (best - target) * side >= 0 or n >= expiry:
                 return None, n                      # cancelled, never filled
             else:
                 continue
@@ -344,7 +344,7 @@ def simulate(x, future, cost_pct):
             out = c.open if not just_filled and (c.open - stop) * side < 0 else stop
         elif not just_filled and (best - target) * side >= 0:
             out = target
-        elif held >= MAX_HOLD:
+        elif held >= max_hold:
             out = c.close
         if out is not None:
             cost = fill * cost_pct / 100
@@ -417,6 +417,161 @@ def backtest_ui():
                 for k in t.columns[4:]]
         st.dataframe(pd.DataFrame(rows), hide_index=True)
         st.download_button("تحميل الصفقات CSV", t.to_csv(index=False).encode("utf-8-sig"), "backtest.csv")
+
+
+# ---------- 15m scalping: sweep > structure shift > FVG ----------
+Q_EXPIRY, Q_HOLD, MAX_STOP_PIPS = 8, 48, 25
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load15(symbol):
+    df = yf.Ticker(symbol).history(period="60d", interval="15m", auto_adjust=False)
+    if df.empty:
+        return df
+    df.columns = [c.lower() for c in df.columns]
+    df = df[["open", "high", "low", "close"]].dropna()
+    df.index = df.index.tz_convert("America/New_York")
+    now = pd.Timestamp.now(tz="America/New_York")
+    return df[df.index + pd.Timedelta("15min") <= now]
+
+
+def pip_size(name):
+    return 0.01 if "JPY" in name else 0.0001
+
+
+def scalp_signals(name, df, spread, min_stop, rr):
+    """Every setup in the data. Each one uses only candles up to its own time."""
+    pip = pip_size(name)
+    floor = max(min_stop, spread * 10) * pip          # cost <= 10% of risk
+    h1 = df.resample("1h").agg({"open": "first", "high": "max",
+                                "low": "min", "close": "last"}).dropna()
+    events = structure(h1)[2]
+    known = [(h1.index[i] + pd.Timedelta("1h"), side) for i, side, _ in events]
+    out, k, bias = [], 0, 0
+    o, h, l, c = (df[x].to_numpy() for x in ("open", "high", "low", "close"))
+    for i in range(48, len(df)):
+        close_time = df.index[i] + pd.Timedelta("15min")
+        while k < len(known) and known[k][0] <= close_time:
+            bias, k = known[k][1], k + 1
+        hour = df.index[i].hour
+        if bias == 0 or not (2 <= hour < 5 or 7 <= hour < 10):
+            continue
+        # a sell is a buy on mirrored prices
+        hi, lo, cl = (h, l, c) if bias == 1 else (-l, -h, -c)
+        for j in range(i - 1, i - 13, -1):            # the liquidity sweep
+            old_low = lo[j - 32:j].min()
+            if not (lo[j] < old_low < cl[j]):
+                continue
+            shift = hi[j - 8:j].max()                 # structure to break
+            first_break = cl[i] > shift and not (cl[j:i] > shift).any()
+            gaps = [g for g in range(j + 2, i + 1) if lo[g] > hi[g - 2]]
+            if first_break and gaps:
+                entry = lo[gaps[-1]]
+                risk = max(entry - (lo[j:i + 1].min() - pip), floor)
+                if risk <= MAX_STOP_PIPS * pip and cl[i] > entry:
+                    out.append({"i": i, "Market": name, "time": close_time,
+                                "Side": "Buy limit" if bias == 1 else "Sell limit",
+                                "Entry": entry * bias,
+                                "Stop": (entry - risk) * bias,
+                                "TP1": (entry + rr * risk) * bias,
+                                "pips": risk / pip})
+            break
+    return out
+
+
+def scalp_backtest(name, df, spread, min_stop, rr):
+    trades, free_at = [], 0
+    for x in scalp_signals(name, df, spread, min_stop, rr):
+        if x["i"] < free_at:
+            continue
+        cost = spread * pip_size(name) / abs(x["Entry"]) * 100
+        r, used = simulate(x, df.iloc[x["i"] + 1:], cost, Q_EXPIRY, Q_HOLD)
+        free_at = x["i"] + used
+        if r is not None:
+            trades.append({"time": x["time"], "Market": name, "side": x["Side"],
+                           "stop_pips": round(x["pips"], 1), "R": r})
+    return trades
+
+
+def still_pending(x, df):
+    after = df.iloc[x["i"] + 1:]
+    side = 1 if x["Side"] == "Buy limit" else -1
+    worst = after.low if side == 1 else after.high
+    best = after.high if side == 1 else after.low
+    return (len(after) < Q_EXPIRY
+            and not ((worst - x["Entry"]) * side <= 0).any()
+            and not ((best - x["TP1"]) * side >= 0).any())
+
+
+def usd_per_pip(name):
+    """Value of one pip for one standard lot, in US dollars."""
+    quote = name[-3:]
+    value = 100_000 * pip_size(name)
+    if quote == "USD":
+        return value
+    pair = f"{quote}/USD" if quote == "GBP" else f"USD/{quote}"
+    rate = load15(MARKETS[pair]).close.iat[-1]
+    return value * rate if quote == "GBP" else value / rate
+
+
+def stats(t):
+    gains, losses = t.R[t.R > 0].sum(), -t.R[t.R < 0].sum()
+    return {"صفقات": len(t), "نسبة الرابحة": f"{(t.R > 0).mean():.0%}" if len(t) else "-",
+            "الإجمالي R": round(t.R.sum(), 1),
+            "Profit factor": round(gains / losses, 2) if losses else None}
+
+
+def scalp_ui():
+    pairs = st.multiselect("الأزواج", PAIRS, default=PAIRS, key="q_pairs")
+    a, b, c = st.columns(3)
+    spread = a.number_input("السبريد (نقطة)", 0.0, 10.0, 1.0, 0.1)
+    min_stop = b.number_input("أقل وقف (نقطة)", 5, 25, 10)
+    rr = c.number_input("الهدف (R)", 1.0, 5.0, 2.0, 0.5)
+    a, b = st.columns(2)
+    balance = a.number_input("رأس المال $", 50, 10_000_000, 1000, 50)
+    risk_pct = b.number_input("المخاطرة %", 0.1, 5.0, 1.0, 0.1)
+    live = st.button("ابحث عن صفقات الآن", type="primary", width="stretch")
+    test = st.button("اختبر آخر 60 يوم", width="stretch")
+    if not (live or test):
+        st.info("الصفقات بتظهر في Killzone لندن ونيويورك بس.")
+        return
+    rows, errors = [], []
+    bar = st.progress(0.0)
+    for n, name in enumerate(pairs, 1):
+        try:
+            df = load15(MARKETS[name])
+            if live:
+                for x in scalp_signals(name, df, spread, min_stop, rr)[-3:]:
+                    if still_pending(x, df):
+                        lot = balance * risk_pct / 100 / (x["pips"] * usd_per_pip(name))
+                        lot = np.floor(lot * 100) / 100
+                        rows.append({"الزوج": name, "النوع": x["Side"],
+                                     "الدخول": f'{x["Entry"]:.5g}', "الوقف": f'{x["Stop"]:.5g}',
+                                     "الهدف": f'{x["TP1"]:.5g}', "الوقف (نقطة)": round(x["pips"], 1),
+                                     "اللوت": lot if lot >= 0.01 else "المخاطرة أصغر من أقل لوت"})
+            else:
+                rows += scalp_backtest(name, df, spread, min_stop, rr)
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+        bar.progress(n / len(pairs), text=name)
+    bar.empty()
+    for e in errors:
+        st.error(e)
+    if not rows:
+        st.info("مفيش صفقات بالشروط دي.")
+        return
+    t = pd.DataFrame(rows)
+    if live:
+        st.dataframe(t.astype(str), hide_index=True)
+        st.warning("راجع الأخبار قبل الدخول، ووقّف بعد خسارتين في اليوم.")
+        return
+    t = t.sort_values("time")
+    cut = t.time.max() - pd.Timedelta("20D")
+    st.dataframe(pd.DataFrame([{"الفترة": "أول 40 يوم (تظبيط)", **stats(t[t.time <= cut])},
+                               {"الفترة": "آخر 20 يوم (حكم)", **stats(t[t.time > cut])}]),
+                 hide_index=True)
+    st.line_chart(pd.Series(t.R.cumsum().values, name="R"))
+    st.download_button("تحميل الصفقات CSV", t.to_csv(index=False).encode("utf-8-sig"), "scalp.csv")
 
 
 # ---------- UI ----------
@@ -516,7 +671,11 @@ def main():
     st.set_page_config(page_title="ماسح الصفقات", layout="wide")
     st.markdown(CSS, unsafe_allow_html=True)
     html('<div class="head"><h1>ماسح الصفقات</h1><p>SMC و ICT و Volume Profile على '
-         f'شموع الساعة المقفولة. Killzone الآن: {killzone() or "لا يوجد"}</p></div>')
+         f'الشموع المقفولة. Killzone الآن: {killzone() or "لا يوجد"}</p></div>')
+    if st.radio("الوضع", ["15 دقيقة (سكالبينج)", "الساعة (سوينج)"],
+                horizontal=True).startswith("15"):
+        scalp_ui()
+        return
     backtest_ui()
     with st.expander("الإعدادات"):
         names = st.multiselect("الأسواق", list(MARKETS), default=list(MARKETS))
