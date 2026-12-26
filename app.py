@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # BLACK PYRAMID v2010.3 — MULTI-MODE FREQUENCY EDITION
 # Institutional Analysis Terminal
 # ============================================================
@@ -11,6 +11,7 @@ import warnings
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import concurrent.futures
+import threading
 import time
 import math
 
@@ -20,6 +21,7 @@ import pandas as pd
 import requests
 import streamlit as st
 import yfinance as yf
+from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -188,14 +190,10 @@ PAIRS = {
     "BTC/USD (Bitcoin)": "BTC-USD", "ETH/USD (Ethereum)": "ETH-USD"}
 
 
+# بدائل بنفس مقياس السعر فقط (GLD/SLV/JPY=F وغيرها تعطي أسعاراً مختلفة تماماً)
 YF_SYMBOL_ALTERNATIVES = {
-    "GC=F": ["GC=F", "XAUUSD=X", "GLD"], "SI=F": ["SI=F", "XAGUSD=X", "SLV"],
-    "DX-Y.NYB": ["DX=F", "DX-Y.NYB", "UUP"],
-    "BTC-USD": ["BTC-USD", "BTC=F"], "ETH-USD": ["ETH-USD", "ETH=F"],
-    "EURUSD=X": ["EURUSD=X", "EUR=F"], "GBPUSD=X": ["GBPUSD=X", "GBP=F"],
-    "USDJPY=X": ["USDJPY=X", "JPY=F"], "AUDUSD=X": ["AUDUSD=X", "AUD=F"],
-    "USDCAD=X": ["USDCAD=X", "CAD=F"], "USDCHF=X": ["USDCHF=X", "CHF=F"],
-    "NZDUSD=X": ["NZDUSD=X", "NZD=F"], "^VIX": ["^VIX", "VIXY", "VXX"]}
+    "GC=F": ["GC=F"], "SI=F": ["SI=F"], "DX-Y.NYB": ["DX-Y.NYB", "DX=F"],
+    "BTC-USD": ["BTC-USD"], "ETH-USD": ["ETH-USD"], "^VIX": ["^VIX"]}
 
 
 KILL_ZONES = {"London Open": (7, 10), "NY Open": (12, 15), "London Close": (15, 17)}
@@ -482,7 +480,7 @@ def get_twelve_data(symbol, interval="4h", outputsize=500):
           "AUDUSD=X":"AUD/USD","NZDUSD=X":"NZD/USD","USDCAD=X":"USD/CAD",
           "BTC-USD":"BTC/USD","ETH-USD":"ETH/USD"}
     td = mp.get(symbol, sanitize_yf_symbol(symbol))
-    im = {"15m":"15min","1h":"1h","4h":"4h","1d":"1day"}
+    im = {"15m":"15min","1h":"1h","4h":"4h","1d":"1day","1wk":"1week"}
     try:
         r = requests.get("https://api.twelvedata.com/time_series",
             params={"symbol": td, "interval": im.get(interval, interval),
@@ -911,7 +909,7 @@ def train_ml_model(trades_data, use_tuning=False, tuning_mode="randomized",
 
     if XGBOOST_AVAILABLE:
         try:
-            xm = xgb.XGBClassifier(random_state=42, use_label_encoder=False,
+            xm = xgb.XGBClassifier(random_state=42, 
                                     eval_metric="logloss", verbosity=0)
             if use_tuning:
                 xm, bp, bcv = tune_model("XGBoost", xm, PARAM_GRIDS["XGBoost"],
@@ -920,7 +918,7 @@ def train_ml_model(trades_data, use_tuning=False, tuning_mode="randomized",
             else:
                 xm = xgb.XGBClassifier(n_estimators=200, max_depth=4,
                     learning_rate=0.05, random_state=42,
-                    use_label_encoder=False, eval_metric="logloss", verbosity=0)
+                    eval_metric="logloss", verbosity=0)
             xm.fit(X_train_raw, y_train)
             yp = xm.predict(X_test_raw); ypr = xm.predict_proba(X_test_raw)[:,1]
             auc = float(roc_auc_score(y_test, ypr)) if len(np.unique(y_test)) > 1 else 0.5
@@ -1007,7 +1005,8 @@ def calc_rsi(series, period=14):
     al = l.ewm(alpha=1/period, adjust=False, min_periods=period).mean()
     rs = ag / al.replace(0, np.nan)
     r = 100 - (100/(1+rs))
-    r = r.where(al > 0, 100.0); r = r.where(ag > 0, 0.0)
+    r = r.mask((al == 0) & (ag > 0), 100.0)
+    r = r.mask((ag == 0) & (al > 0), 0.0)
     return r.fillna(50).clip(0, 100)
 
 
@@ -1074,10 +1073,9 @@ def find_confirmed_swings(df, order=3):
         return out
     rm = out["high"].rolling(w, min_periods=w).max()
     rn = out["low"].rolling(w, min_periods=w).min()
-    im = (out["high"] >= rm - 1e-12) & rm.notna()
-    inn = (out["low"] <= rn + 1e-12) & rn.notna()
-    out["swing_high"] = im.shift(order).fillna(False).astype(bool)
-    out["swing_low"] = inn.shift(order).fillna(False).astype(bool)
+    # القمة/القاع الحقيقي: شمعة المنتصف مقارنة بما قبلها وما بعدها
+    out["swing_high"] = (out["high"].shift(order) >= rm - 1e-12) & rm.notna()
+    out["swing_low"] = (out["low"].shift(order) <= rn + 1e-12) & rn.notna()
     out["swing_high_price"] = out["high"].shift(order).where(out["swing_high"], np.nan)
     out["swing_low_price"] = out["low"].shift(order).where(out["swing_low"], np.nan)
     return out
@@ -1234,6 +1232,7 @@ def candle_confirmation(df, direction):
 def detect_divergence(df):
     if len(df) < 30: return None
     w = find_confirmed_swings(df, 3)
+    w["rsi"] = w["rsi"].shift(3)
     lo = w.index[w["swing_low"]].tolist(); hi = w.index[w["swing_high"]].tolist()
     if len(lo) >= 2:
         p1, p2 = lo[-2], lo[-1]
@@ -2848,7 +2847,7 @@ def quick_backtest(symbol, pair_name, lookback=200, run_mc=True):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def get_all_signals_parallel():
+def get_all_signals_parallel(selected_pairs):
     results = []
     def one(pn, sym):
         try:
@@ -2945,8 +2944,11 @@ def get_all_signals_parallel():
                 "RR3": round(lv.get("risk_reward_3", 0), 2) if lv else 0,
                 "_ec_score": ec_score, "_flip_ec_score": flip_ec_score}
         except Exception: return None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
-        futs = {ex.submit(one, p, s): (p, i) for i, (p, s) in enumerate(PAIRS.items())}
+    ctx = get_script_run_ctx()
+    def attach_ctx():
+        add_script_run_ctx(threading.current_thread(), ctx)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10, initializer=attach_ctx) as ex:
+        futs = {ex.submit(one, p, s): (p, i) for i, (p, s) in enumerate((n, PAIRS[n]) for n in selected_pairs)}
         for f in concurrent.futures.as_completed(futs):
             try:
                 r = f.result()
@@ -2969,12 +2971,12 @@ def get_all_signals_parallel():
 
 
 
-def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
+def find_strongest_trades(selected_pairs, max_trades=MAX_STRONG_TRADES):
     """
     يعيد أفضل N إشارات (BUY/SELL مع مستويات SL/TP) مرتبة حسب القوة.
     لا يشترط اجتياز البوابة — بل يعرض حالة البوابة لكل صفقة بوضوح.
     """
-    df = get_all_signals_parallel()
+    df = get_all_signals_parallel(tuple(selected_pairs))
     if df is None or df.empty:
         return {"status": "NONE",
                 "message": "تعذر جلب البيانات — جرب 🔄 تحديث"}
@@ -2983,7 +2985,7 @@ def find_strongest_trades(max_trades=MAX_STRONG_TRADES):
     valid = df[df["الإشارة"].isin(["BUY", "SELL"])].copy()
     if valid.empty:
         return {"status": "NONE",
-                "message": "كل الأزواج في حالة WAIT الآن — لا يوجد اتجاه واضح. "
+                "message": "كل الأزواج المختارة في حالة WAIT الآن — لا يوجد اتجاه واضح. "
                            "هذا طبيعي في أوقات التذبذب أو إغلاق السوق."}
 
 
@@ -3356,6 +3358,26 @@ with hl:
 
 with hr:
     st.markdown('<div style="height: 32px;"></div>', unsafe_allow_html=True)
+    mode_sel = st.radio("💱 العملات المراد تحليلها",
+                        ["كل الأزواج", "حسب العملة", "أزواج محددة"],
+                        horizontal=True, key="sel_mode")
+    if mode_sel == "حسب العملة":
+        ccys = st.multiselect("اختر العملات",
+                              list(CENTRAL_BANK_RATES) + ["XAU", "XAG", "BTC", "ETH"],
+                              default=["USD"], key="sel_ccys")
+        selected_pairs = [p for p in PAIRS
+                          if set(parse_pair_currencies(p)) & set(ccys)]
+    elif mode_sel == "أزواج محددة":
+        selected_pairs = st.multiselect("اختر الأزواج", list(PAIRS),
+                                        default=["XAU/USD (Gold)", "EUR/USD"],
+                                        key="sel_pairs")
+    else:
+        selected_pairs = list(PAIRS)
+    st.caption(f"عدد الأزواج المختارة: {len(selected_pairs)}")
+    # مسح النتائج القديمة عند تغيير الاختيار
+    if st.session_state.get("_last_selection") != selected_pairs:
+        st.session_state.strong_trade_result = None
+        st.session_state["_last_selection"] = selected_pairs
     br = st.columns([1, 1])
     with br[0]:
         if st.button("🔄 تحديث", width="stretch", key="btn_ref"):
@@ -3363,10 +3385,13 @@ with hr:
             st.cache_data.clear()
             st.toast("✅ تم التحديث")
     with br[1]:
-        if st.button(f"🎯 أعثر على {MAX_STRONG_TRADES} صفقات قوية", width="stretch", key="btn_strong"):
+        if st.button(f"🎯 أعثر على {MAX_STRONG_TRADES} صفقات قوية", width="stretch", key="btn_strong",
+                     disabled=not selected_pairs):
             with st.spinner(f"🔍 جاري البحث عن أفضل {MAX_STRONG_TRADES} صفقات..."):
+                if st.session_state.economic_events is None:
+                    st.session_state.economic_events = get_fmp_economic_calendar()
                 st.session_state.strong_trade_result = find_strongest_trades(
-                    max_trades=MAX_STRONG_TRADES)
+                    selected_pairs, max_trades=MAX_STRONG_TRADES)
             st.rerun()
 
 
@@ -3597,7 +3622,7 @@ else:
     st.markdown('<div class="section-title">🏆 الصفقات القوية</div>',
                 unsafe_allow_html=True)
     st.info(f"🎯 اضغط **'أعثر على {MAX_STRONG_TRADES} صفقات قوية'** أعلاه لبدء البحث "
-            f"في جميع الأزواج ({len(PAIRS)} زوج). سيتم عرض أفضل {MAX_STRONG_TRADES} "
+            f"في الأزواج المختارة ({len(selected_pairs)}). سيتم عرض أفضل {MAX_STRONG_TRADES} "
             f"إشارات (العابرة للبوابة أولاً ثم الأقوى).")
 
 
