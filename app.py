@@ -2067,6 +2067,24 @@ def find_order_block_levels(df, current_price, direction, lookback=100):
 
 
 
+SL_SWING_MAX_ATR = 4.0   # وقف أبعد من هذا = لا صفقة
+
+
+def swing_stop(df, direction, price, atr):
+    """الوقف خلف آخر قاع/قمة مؤكدة (مع ذيل السحب)، وإلا None."""
+    d = 1 if direction == "BUY" else -1
+    v = df if d == 1 else _mirror(df)
+    w = find_confirmed_swings(v, 3)
+    low = w["low"].to_numpy(float)
+    for i in np.flatnonzero(w["swing_low"].to_numpy(bool))[::-1]:
+        level = float(low[i - 3:].min())     # يشمل أي ذيل سحب بعد القاع
+        if level >= price * d - 0.15 * atr: continue
+        sl = min(level - SL_BUFFER_ATR * atr, price * d - SL_MIN_DIST_ATR * atr)
+        if price * d - sl > SL_SWING_MAX_ATR * atr: return None, ""
+        return sl * d, "Swing Low" if d == 1 else "Swing High"
+    return None, ""
+
+
 def calculate_ict_sl_tp(df, direction, current_price, profile):
     atr = safe_float(df["atr"].iloc[-1], np.nan)
     if not np.isfinite(atr) or atr <= 0: return None
@@ -2142,40 +2160,10 @@ def calculate_ict_sl_tp(df, direction, current_price, profile):
         candidates.sort(key=lambda x: x[0])
 
 
-    min_dist = SL_MIN_DIST_ATR * atr
-    max_dist = SL_MAX_DIST_ATR * atr
-    chosen_level = None; chosen_name = "ATR Fallback"
-
-
-    for lvl, nm, src in candidates:
-        dist = abs(current_price - lvl)
-        if min_dist <= dist <= max_dist:
-            chosen_level = lvl; chosen_name = nm; break
-    if chosen_level is None and candidates:
-        for lvl, nm, src in candidates:
-            dist = abs(current_price - lvl)
-            if dist >= min_dist:
-                chosen_level = lvl; chosen_name = nm; break
-        if chosen_level is None:
-            chosen_level = candidates[0][0]; chosen_name = candidates[0][1]
-    if chosen_level is None:
-        if direction == "BUY": chosen_level = current_price - 1.0 * atr
-        else: chosen_level = current_price + 1.0 * atr
-        chosen_name = "ATR (No levels)"
-
-
-    if direction == "BUY":
-        sl = chosen_level - SL_BUFFER_ATR * atr
-    else:
-        sl = chosen_level + SL_BUFFER_ATR * atr
-    if direction == "BUY":
-        if (current_price - sl) < min_dist: sl = current_price - min_dist
-    else:
-        if (sl - current_price) < min_dist: sl = current_price + min_dist
-
-
+    sl, chosen_name = swing_stop(df, direction, current_price, atr)
+    if sl is None: return None
+    chosen_level = sl + (SL_BUFFER_ATR if direction == "BUY" else -SL_BUFFER_ATR) * atr
     risk = abs(current_price - sl)
-    if risk <= 0: return None
 
 
     liq_tp = find_nearest_liquidity(df, current_price, direction)
@@ -3182,11 +3170,17 @@ def find_strongest_trades(selected_pairs, max_trades=MAX_STRONG_TRADES):
         if price is None or data is None:
             continue
         try:
-            result = generate_signal(data, price, pair, sym,
+            bars = closed_bars(data)
+            entry = float(bars["close"].iloc[-1])   # ثابت حتى إغلاق الشمعة التالية
+            result = generate_signal(bars, entry, pair, sym,
                                      skip_external_filters=False)
         except Exception:
             continue
         if result["signal"] == "WAIT" or result["levels"] is None:
+            continue
+        # السعر الحالي تجاوز الوقف: الصفقة لم تعد صالحة
+        sign = 1 if result["signal"] == "BUY" else -1
+        if (price - result["levels"]["stop_loss"]) * sign <= 0:
             continue
 
 
@@ -3204,7 +3198,7 @@ def find_strongest_trades(selected_pairs, max_trades=MAX_STRONG_TRADES):
 
 
         trades.append({
-            "pair": pair, "price": price, "sym": sym,
+            "pair": pair, "price": entry, "live": price, "sym": sym,
             "result": result, "row": best.to_dict(),
             "ec": ec,
             "gate_ok": gate_ok, "gate_msg": gate_msg,
@@ -3226,6 +3220,13 @@ def find_strongest_trades(selected_pairs, max_trades=MAX_STRONG_TRADES):
 
 
 
+def closed_bars(data, hours=4):
+    """يحذف الشمعة التي لم تُغلق بعد، حتى لا يتحرك الوقف والأهداف معها."""
+    last = data.index[-1]
+    now = pd.Timestamp.now(tz=last.tz) if last.tz else pd.Timestamp.now("UTC").tz_localize(None)
+    return data.iloc[:-1] if last + pd.Timedelta(hours=hours) > now else data
+
+
 def find_pending_orders(selected_pairs):
     """أوامر Limit (عند ارتداد) و Stop (عند اختراق) في اتجاه الإشارة فقط."""
     rows = []
@@ -3235,7 +3236,8 @@ def find_pending_orders(selected_pairs):
             price, _ = get_spot_price(sym)
             data = get_historical_data(sym, "6mo", "4h")
             if price is None or data is None: continue
-            res = generate_signal(data, price, pair, sym)
+            bars = closed_bars(data)
+            res = generate_signal(bars, float(bars["close"].iloc[-1]), pair, sym)
             d = res["signal"]
             if d not in ("BUY", "SELL"): continue
             flt = res["filter_results"]
@@ -3967,6 +3969,8 @@ if _str_res:
             _bp = t["pair"]; _br = t["result"]; _blv = _br["levels"]
             _bsig = _br["signal"]; _bc = _br["confidence"]
             _bprice = t["price"]; _ec = t.get("ec")
+            st.caption(f"📌 السعر أدناه هو سعر الدخول (إغلاق آخر شمعة 4H) · "
+                       f"السعر الحالي: {fmt_price(t['live'], t['pair'])}")
             _gate_ok = t.get("gate_ok", False)
             _gate_msg = t.get("gate_msg", "")
             _bacc = "#7cd4a0" if _bsig == "BUY" else "#f57a7a"
