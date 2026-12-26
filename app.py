@@ -441,7 +441,7 @@ def pip_size(name):
     return 0.01 if "JPY" in name else 0.0001
 
 
-def scalp_signals(name, df, spread, min_stop, rr, crypto_cost=0.05):
+def scalp_signals(name, df, spread, min_stop, rr, crypto_cost=0.05, all_hours=False):
     """Every setup in the data. Each one uses only candles up to its own time."""
     crypto = name in CRYPTO
     pip = 0 if crypto else pip_size(name)
@@ -457,7 +457,7 @@ def scalp_signals(name, df, spread, min_stop, rr, crypto_cost=0.05):
         while k < len(known) and known[k][0] <= close_time:
             bias, k = known[k][1], k + 1
         hour = df.index[i].hour
-        if bias == 0 or not (2 <= hour < 5 or 7 <= hour < 10):
+        if bias == 0 or not (all_hours or 2 <= hour < 5 or 7 <= hour < 10):
             continue
         # a sell is a buy on mirrored prices
         hi, lo, cl = (h, l, c) if bias == 1 else (-l, -h, -c)
@@ -486,9 +486,9 @@ def scalp_signals(name, df, spread, min_stop, rr, crypto_cost=0.05):
     return out
 
 
-def scalp_backtest(name, df, spread, min_stop, rr, crypto_cost=0.05):
+def scalp_backtest(name, df, spread, min_stop, rr, crypto_cost=0.05, all_hours=False):
     trades, free_at = [], 0
-    for x in scalp_signals(name, df, spread, min_stop, rr, crypto_cost):
+    for x in scalp_signals(name, df, spread, min_stop, rr, crypto_cost, all_hours):
         if x["i"] < free_at:
             continue
         cost = (crypto_cost if name in CRYPTO
@@ -586,6 +586,63 @@ def scalp_ui():
                  hide_index=True)
     st.line_chart(pd.Series(t.R.cumsum().values, name="R"))
     st.download_button("تحميل الصفقات CSV", t.to_csv(index=False).encode("utf-8-sig"), "scalp.csv")
+
+
+# ---------- Bitcoin page ----------
+def btc_ui():
+    cost = st.number_input("التكلفة % (دخول وخروج)", 0.0, 1.0, 0.05, 0.01, key="btc_cost")
+    all_hours = st.toggle("ابحث في كل الساعات (مش Killzone بس)", value=True)
+    st.button("حدّث", type="primary", width="stretch")
+    try:
+        h1, m15 = load("BTC-USD"), load15("BTC-USD")
+        report, vp = trend_report(h1), volume_profile(h1)
+    except Exception as e:
+        st.error(f"تعذر تحميل البيانات: {e}")
+        return
+    if report is None or vp is None or m15.empty:
+        st.error("البيانات غير كافية دلوقتي.")
+        return
+    price = m15.close.iat[-1]
+    st.metric(f"BTC/USD - إغلاق {m15.index[-1] + pd.Timedelta('15min'):%H:%M} NY", f"{price:,.0f}")
+    html(trend_card("Bitcoin", report))
+
+    zones = [z for z in structure(h1)[1] if untouched(h1, z)]
+    below = max((z for z in zones if z["side"] == 1 and z["high"] < price),
+                key=lambda z: z["high"], default=None)
+    above = min((z for z in zones if z["side"] == -1 and z["low"] > price),
+                key=lambda z: z["low"], default=None)
+    levels = [("منطقة بيع (ساعة)", f'{above["low"]:,.0f} - {above["high"]:,.0f}' if above else "-"),
+              ("أعلى منطقة القيمة VAH", f'{vp["vah"]:,.0f}'),
+              ("نقطة التحكم POC", f'{vp["poc"]:,.0f}'),
+              ("أسفل منطقة القيمة VAL", f'{vp["val"]:,.0f}'),
+              ("منطقة شراء (ساعة)", f'{below["low"]:,.0f} - {below["high"]:,.0f}' if below else "-")]
+    html('<div class="card buy">' + "".join(
+        f'<div class="lvl"><span>{n}</span><b>{v}</b></div>' for n, v in levels) + "</div>")
+
+    st.subheader("صفقات 15 دقيقة")
+    signals = scalp_signals("Bitcoin", m15, 0, 0, 2.0, cost, all_hours)
+    pending = [x for x in signals[-3:] if still_pending(x, m15)]
+    for x in pending[-1:]:
+        st.success(f'{"شراء" if x["Side"] == "Buy limit" else "بيع"} معلّق | دخول {x["Entry"]:,.0f} | '
+                   f'وقف {x["Stop"]:,.0f} | هدف {x["TP1"]:,.0f}')
+    if not pending:
+        st.info("مفيش صفقة معلّقة دلوقتي. استنى وحدّث بعد قفل شمعة 15 دقيقة.")
+    d = m15.iloc[-160:]
+    fig = go.Figure(go.Candlestick(x=d.index, open=d.open, high=d.high, low=d.low, close=d.close))
+    for x in pending[-1:]:
+        for key, color in (("Entry", "#f2b84b"), ("Stop", "#f0706a"), ("TP1", "#35c2a1")):
+            fig.add_hline(y=x[key], line_color=color, annotation_text=key)
+    fig.update_layout(template="plotly_dark", height=420, margin=dict(l=5, r=5, t=10, b=5),
+                      xaxis_rangeslider_visible=False)
+    st.plotly_chart(fig, width="stretch")
+
+    st.subheader("اختبار آخر 60 يوم")
+    rows = []
+    for label, every in (("Killzone بس", False), ("كل الساعات", True)):
+        t = pd.DataFrame(scalp_backtest("Bitcoin", m15, 0, 0, 2.0, cost, every),
+                         columns=["time", "Market", "side", "stop_pct", "R"])
+        rows.append({"الوقت": label, **stats(t)})
+    st.dataframe(pd.DataFrame(rows), hide_index=True)
 
 
 # ---------- UI ----------
@@ -686,8 +743,29 @@ def main():
     st.markdown(CSS, unsafe_allow_html=True)
     html('<div class="head"><h1>ماسح الصفقات</h1><p>SMC و ICT و Volume Profile على '
          f'الشموع المقفولة. Killzone الآن: {killzone() or "لا يوجد"}</p></div>')
-    if st.radio("الوضع", ["15 دقيقة (سكالبينج)", "الساعة (سوينج)"],
-                horizontal=True).startswith("15"):
+    with st.expander("تحميل بيانات EUR/USD التاريخية"):
+        if st.button("جهّز البيانات"):
+            for label, period, interval in (("يومي (كل المتاح)", "max", "1d"),
+                                            ("ساعة (سنتين)", "730d", "1h"),
+                                            ("15 دقيقة (60 يوم)", "60d", "15m")):
+                raw = yf.Ticker("EURUSD=X").history(period=period, interval=interval,
+                                                    auto_adjust=False)
+                if raw.empty:
+                    st.warning(f"مفيش بيانات: {label}")
+                    continue
+                st.session_state[f"csv_{interval}"] = (
+                    label, raw[["Open", "High", "Low", "Close"]].to_csv())
+        for interval in ("1d", "1h", "15m"):
+            if f"csv_{interval}" in st.session_state:
+                label, text = st.session_state[f"csv_{interval}"]
+                st.download_button(f"تحميل {label}", text, f"eurusd_{interval}.csv",
+                                   key=f"dl_{interval}")
+    mode = st.radio("الوضع", ["بيتكوين", "15 دقيقة (كل الأسواق)", "الساعة (سوينج)"],
+                    horizontal=True)
+    if mode == "بيتكوين":
+        btc_ui()
+        return
+    if mode.startswith("15"):
         scalp_ui()
         return
     backtest_ui()
