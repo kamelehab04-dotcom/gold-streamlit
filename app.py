@@ -3786,6 +3786,35 @@ details { background: #0d1017 !important; border-radius: 16px !important;
 
 
 
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;700&display=swap');
+:root{--ink:#0d1220;--stone:#161d2e;--line:#2a3348;--gold:#e6c87c;--text:#edf0f7;--mute:#9aa4bb}
+.stApp{background:var(--ink);color:var(--text)}
+.stApp p,.stApp label,.stApp button,.stApp h1,.stApp h2,.stApp h3,.hero,.section-title{font-family:'IBM Plex Sans Arabic',Tahoma,sans-serif}
+.block-container{max-width:1050px;padding:3.5rem 1rem 3rem}
+[data-testid="stMarkdownContainer"],[data-testid="stWidgetLabel"],[data-testid="stCaptionContainer"]{direction:rtl;text-align:right}
+.hero{background:var(--stone);border:0;border-bottom:3px solid var(--gold);border-radius:4px 4px 0 0;box-shadow:none;text-align:center}
+.hero::before{display:none}
+.hero img{margin:0 auto}
+.stButton button{min-height:48px;width:100%;border-radius:8px;border:1px solid var(--gold);background:transparent;color:var(--gold);font-weight:700}
+.stButton button:hover{background:var(--gold);color:var(--ink);border-color:var(--gold)}
+.stButton button:focus-visible{outline:3px solid var(--text);outline-offset:2px}
+.stButton button:disabled{opacity:.4}
+.stTabs [data-baseweb="tab-list"]{direction:rtl;gap:2px;overflow-x:auto;border-bottom:1px solid var(--line)}
+.stTabs [data-baseweb="tab"]{flex:1;min-width:max-content;padding:10px 12px;color:var(--mute)}
+.stTabs [aria-selected="true"]{color:var(--gold);background:var(--stone)}
+.stTabs [data-baseweb="tab-highlight"]{background:var(--gold)}
+div[data-testid="stMetric"]{background:var(--stone);border:0;border-right:3px solid var(--line);border-radius:4px;padding:10px 14px}
+div[data-testid="stMetricValue"]{font-size:1.35rem;font-variant-numeric:tabular-nums;direction:ltr;text-align:right}
+[data-testid="stExpander"]{border:1px solid var(--line);border-radius:6px;background:var(--stone)}
+.section-title{color:var(--gold);font-size:1.1rem;font-weight:700;margin:1.2rem 0 .6rem}
+@media(max-width:640px){
+ [data-testid="stHorizontalBlock"]{gap:.5rem}
+ .hero img{width:120px!important}
+ div[data-testid="stMetricValue"]{font-size:1.15rem}
+}
+</style>""", unsafe_allow_html=True)
+
 # ═══════════════════════════════════════════════
 # HERO
 # ═══════════════════════════════════════════════
@@ -3918,264 +3947,270 @@ if _changed:
 _str_res = st.session_state.get("strong_trade_result")
 
 
-if _str_res:
-    if _str_res.get("status") == "NONE":
-        st.markdown('<div class="section-title">🏆 الصفقات القوية</div>',
-                    unsafe_allow_html=True)
-        _msg = _str_res.get("message", "لا توجد إشارات صالحة الآن.")
-        st.warning(f"⏸️ **{_msg}**")
-        st.caption(f"البوابة تتطلب: ثقة ≥ {MIN_EMIT_CONFIDENCE:.0f}% **و** "
-                   f"تأكيد ≥ {MIN_EMIT_CONFIDENCE:.0f}/100")
+tab_strong, tab_rank, tab_pend, tab_setup = st.tabs(
+    ["🎯 القوية", "🏆 المرتبة", "⏳ المعلقة", "🧩 النماذج"])
+with tab_strong:
+    if _str_res:
+        if _str_res.get("status") == "NONE":
+            st.markdown('<div class="section-title">🏆 الصفقات القوية</div>',
+                        unsafe_allow_html=True)
+            _msg = _str_res.get("message", "لا توجد إشارات صالحة الآن.")
+            st.warning(f"⏸️ **{_msg}**")
+            st.caption(f"البوابة تتطلب: ثقة ≥ {MIN_EMIT_CONFIDENCE:.0f}% **و** "
+                       f"تأكيد ≥ {MIN_EMIT_CONFIDENCE:.0f}/100")
 
 
-    elif _str_res.get("status") == "FOUND":
-        _trades = _str_res.get("trades", [])
-        _n = len(_trades)
-        _n_pass = _str_res.get("n_pass", 0)
-        _n_watch = _n - _n_pass
+        elif _str_res.get("status") == "FOUND":
+            _trades = _str_res.get("trades", [])
+            _n = len(_trades)
+            _n_pass = _str_res.get("n_pass", 0)
+            _n_watch = _n - _n_pass
 
 
-        if _n_pass > 0 and _n_watch > 0:
-            _summ_color = "#7cd4a0"
-            _summ_icon = "🎯"
-            _summ_text = (f"**{_n_pass}** عابرة البوابة ✅ · "
-                          f"**{_n_watch}** قوية لكن تحت البوابة ⚠️")
-        elif _n_pass > 0:
-            _summ_color = "#7cd4a0"
-            _summ_icon = "🎯"
-            _summ_text = f"كل الصفقات ({_n_pass}) عابرة البوابة ✅"
-        else:
-            _summ_color = "#f5c87a"
-            _summ_icon = "⚠️"
-            _summ_text = (f"لا صفقات عابرة البوابة الآن — "
-                          f"أقوى {_n} إشارات للمراقبة فقط ⚠️")
-
-
-        st.markdown(f"""
-        <div style="background:{_summ_color}22; padding:14px 20px;
-                    border-radius:12px; margin:20px 0;
-                    border:2px solid {_summ_color}66;">
-            <span style="color:{_summ_color}; font-weight:800; font-size:1.05rem;">
-                {_summ_icon} {_summ_text}
-            </span>
-            <div style="color:#8b95a8; font-size:0.82rem; margin-top:6px;">
-                بوابة الجودة: ثقة ≥ {MIN_EMIT_CONFIDENCE:.0f}% و تأكيد ≥ {MIN_EMIT_CONFIDENCE:.0f}/100
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-
-
-        for idx, t in enumerate(_trades, 1):
-            _bp = t["pair"]; _br = t["result"]; _blv = _br["levels"]
-            _bsig = _br["signal"]; _bc = _br["confidence"]
-            _bprice = t["price"]; _ec = t.get("ec")
-            st.caption(f"📌 السعر أدناه هو سعر الدخول (إغلاق آخر شمعة 4H) · "
-                       f"السعر الحالي: {fmt_price(t['live'], t['pair'])}")
-            _gate_ok = t.get("gate_ok", False)
-            _gate_msg = t.get("gate_msg", "")
-            _bacc = "#7cd4a0" if _bsig == "BUY" else "#f57a7a"
-            _rank_icon = {1: "🥇", 2: "🥈", 3: "🥉"}.get(idx, f"#{idx}")
-
-
-            if _gate_ok:
-                _badge = (
-                    f'<span style="background:#7cd4a022; color:#7cd4a0; '
-                    f'padding:4px 12px; border-radius:16px; font-size:0.8rem; '
-                    f'font-weight:800; border:1px solid #7cd4a066; margin-left:8px;">'
-                    f'✅ عابرة البوابة</span>')
-                _border = "#7cd4a0"
-                _opacity = "1.0"
+            if _n_pass > 0 and _n_watch > 0:
+                _summ_color = "#7cd4a0"
+                _summ_icon = "🎯"
+                _summ_text = (f"**{_n_pass}** عابرة البوابة ✅ · "
+                              f"**{_n_watch}** قوية لكن تحت البوابة ⚠️")
+            elif _n_pass > 0:
+                _summ_color = "#7cd4a0"
+                _summ_icon = "🎯"
+                _summ_text = f"كل الصفقات ({_n_pass}) عابرة البوابة ✅"
             else:
-                _badge = (
-                    f'<span style="background:#f5c87a22; color:#f5c87a; '
-                    f'padding:4px 12px; border-radius:16px; font-size:0.8rem; '
-                    f'font-weight:800; border:1px solid #f5c87a66; margin-left:8px;">'
-                    f'⚠️ تحت البوابة — مراقبة فقط</span>')
-                _border = "#f5c87a"
-                _opacity = "0.92"
+                _summ_color = "#f5c87a"
+                _summ_icon = "⚠️"
+                _summ_text = (f"لا صفقات عابرة البوابة الآن — "
+                              f"أقوى {_n} إشارات للمراقبة فقط ⚠️")
 
 
-            st.markdown(
-                f'<div style="margin:24px 0 14px 0; padding:12px 18px; '
-                f'background:linear-gradient(90deg, {_bacc}22, transparent); '
-                f'border-left:4px solid {_bacc}; border-radius:10px; opacity:{_opacity};">'
-                f'<span style="color:{_bacc}; font-size:1.15rem; font-weight:800;">'
-                f'{_rank_icon} صفقة #{idx}</span>'
-                f'<span style="color:#e8edf5; font-size:1.15rem; font-weight:700; '
-                f'margin:0 10px;">— {_bp}</span>'
-                f'<span style="color:{_bacc}; font-size:1.1rem; font-weight:800;">'
-                f'· {_bsig} · {_bc:.1f}% · {_br["trade_grade"]}</span>'
-                f'{_badge}'
-                f'</div>',
-                unsafe_allow_html=True)
+            st.markdown(f"""
+            <div style="background:{_summ_color}22; padding:14px 20px;
+                        border-radius:12px; margin:20px 0;
+                        border:2px solid {_summ_color}66;">
+                <span style="color:{_summ_color}; font-weight:800; font-size:1.05rem;">
+                    {_summ_icon} {_summ_text}
+                </span>
+                <div style="color:#8b95a8; font-size:0.82rem; margin-top:6px;">
+                    بوابة الجودة: ثقة ≥ {MIN_EMIT_CONFIDENCE:.0f}% و تأكيد ≥ {MIN_EMIT_CONFIDENCE:.0f}/100
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
 
 
-            _bs1, _bs2 = st.columns([1.4, 1.2])
-            with _bs1:
-                st.markdown(f"""
-                <div style="background:linear-gradient(145deg, #0a1a12, #0d1710);
-                            padding:22px 18px; border-radius:20px; text-align:center;
-                            border:2px solid {_border};
-                            box-shadow:0 0 25px {_border}44, 0 12px 30px rgba(0,0,0,0.6);">
-                    <div style="color:#7cd4a0; font-size:0.75rem; font-weight:800;
-                                letter-spacing:2px;">{_rank_icon} RANK #{idx}</div>
-                    <div style="color:#e8edf5; font-size:1.15rem; font-weight:800;
-                                margin-top:6px;">{_bp}</div>
-                    <div style="font-size:2.8rem; font-weight:900; color:{_bacc};
-                                letter-spacing:3px; margin:8px 0; line-height:1;">
-                        {_bsig}</div>
-                    <div style="color:#c8d2e2; font-size:1rem;">
-                        Confidence: <b>{_bc:.1f}%</b></div>
-                    <div style="color:{_bacc}; font-size:1rem; font-weight:800;
-                                margin-top:6px; letter-spacing:1.5px;">
-                        Grade: {_br['trade_grade']}</div>
-                </div>""", unsafe_allow_html=True)
+            for idx, t in enumerate(_trades, 1):
+                _bp = t["pair"]; _br = t["result"]; _blv = _br["levels"]
+                _bsig = _br["signal"]; _bc = _br["confidence"]
+                _bprice = t["price"]; _ec = t.get("ec")
+                st.caption(f"📌 السعر أدناه هو سعر الدخول (إغلاق آخر شمعة 4H) · "
+                           f"السعر الحالي: {fmt_price(t['live'], t['pair'])}")
+                _gate_ok = t.get("gate_ok", False)
+                _gate_msg = t.get("gate_msg", "")
+                _bacc = "#7cd4a0" if _bsig == "BUY" else "#f57a7a"
+                _rank_icon = {1: "🥇", 2: "🥈", 3: "🥉"}.get(idx, f"#{idx}")
 
 
-            with _bs2:
-                st.metric("💵 السعر", fmt_price(_bprice, _bp))
-                if _blv:
-                    st.metric("🛑 SL", fmt_price(_blv["stop_loss"], _bp),
-                              help=_blv.get("sources", {}).get("sl", ""))
-                    st.metric("🎯 TP1", fmt_price(_blv["target1"], _bp),
-                              help=_blv.get("sources", {}).get("tp1", ""))
-                    st.metric("🎯 TP2", fmt_price(_blv["target2"], _bp),
-                              help=_blv.get("sources", {}).get("tp2", ""))
-                    st.metric("🎯 TP3", fmt_price(_blv["target3"], _bp),
-                              help=_blv.get("sources", {}).get("tp3", ""))
+                if _gate_ok:
+                    _badge = (
+                        f'<span style="background:#7cd4a022; color:#7cd4a0; '
+                        f'padding:4px 12px; border-radius:16px; font-size:0.8rem; '
+                        f'font-weight:800; border:1px solid #7cd4a066; margin-left:8px;">'
+                        f'✅ عابرة البوابة</span>')
+                    _border = "#7cd4a0"
+                    _opacity = "1.0"
+                else:
+                    _badge = (
+                        f'<span style="background:#f5c87a22; color:#f5c87a; '
+                        f'padding:4px 12px; border-radius:16px; font-size:0.8rem; '
+                        f'font-weight:800; border:1px solid #f5c87a66; margin-left:8px;">'
+                        f'⚠️ تحت البوابة — مراقبة فقط</span>')
+                    _border = "#f5c87a"
+                    _opacity = "0.92"
 
 
-            if _blv:
-                _rr1 = _blv["risk_reward_1"]; _rr2 = _blv["risk_reward_2"]
-                _rr3 = _blv["risk_reward_3"]
-                _src = _blv.get("sources", {})
                 st.markdown(
-                    f'<div style="margin-top:10px; display:flex; gap:6px; flex-wrap:wrap;">'
-                    f'<span style="background:rgba(245,122,122,0.15); padding:5px 12px; '
-                    f'border-radius:16px; color:#f57a7a; font-size:0.78rem; '
-                    f'border:1px solid rgba(245,122,122,0.35); font-weight:600;">'
-                    f'🛑 SL: {_src.get("sl","—")}</span>'
-                    f'<span style="background:rgba(230,200,124,0.15); padding:5px 12px; '
-                    f'border-radius:16px; color:#e6c87c; font-size:0.78rem; '
-                    f'border:1px solid rgba(230,200,124,0.35);">'
-                    f'RR1 1:{_rr1:.2f}</span>'
-                    f'<span style="background:rgba(124,212,160,0.12); padding:5px 12px; '
-                    f'border-radius:16px; color:#7cd4a0; font-size:0.78rem; '
-                    f'border:1px solid rgba(124,212,160,0.35);">'
-                    f'RR2 1:{_rr2:.2f}</span>'
-                    f'<span style="background:rgba(124,212,160,0.12); padding:5px 12px; '
-                    f'border-radius:16px; color:#7cd4a0; font-size:0.78rem; '
-                    f'border:1px solid rgba(124,212,160,0.35);">'
-                    f'RR3 1:{_rr3:.2f}</span>'
+                    f'<div style="margin:24px 0 14px 0; padding:12px 18px; '
+                    f'background:linear-gradient(90deg, {_bacc}22, transparent); '
+                    f'border-left:4px solid {_bacc}; border-radius:10px; opacity:{_opacity};">'
+                    f'<span style="color:{_bacc}; font-size:1.15rem; font-weight:800;">'
+                    f'{_rank_icon} صفقة #{idx}</span>'
+                    f'<span style="color:#e8edf5; font-size:1.15rem; font-weight:700; '
+                    f'margin:0 10px;">— {_bp}</span>'
+                    f'<span style="color:{_bacc}; font-size:1.1rem; font-weight:800;">'
+                    f'· {_bsig} · {_bc:.1f}% · {_br["trade_grade"]}</span>'
+                    f'{_badge}'
                     f'</div>',
                     unsafe_allow_html=True)
 
 
-                if not _gate_ok and _gate_msg:
+                _bs1, _bs2 = st.columns([1.4, 1.2])
+                with _bs1:
+                    st.markdown(f"""
+                    <div style="background:linear-gradient(145deg, #0a1a12, #0d1710);
+                                padding:22px 18px; border-radius:20px; text-align:center;
+                                border:2px solid {_border};
+                                box-shadow:0 0 25px {_border}44, 0 12px 30px rgba(0,0,0,0.6);">
+                        <div style="color:#7cd4a0; font-size:0.75rem; font-weight:800;
+                                    letter-spacing:2px;">{_rank_icon} RANK #{idx}</div>
+                        <div style="color:#e8edf5; font-size:1.15rem; font-weight:800;
+                                    margin-top:6px;">{_bp}</div>
+                        <div style="font-size:2.8rem; font-weight:900; color:{_bacc};
+                                    letter-spacing:3px; margin:8px 0; line-height:1;">
+                            {_bsig}</div>
+                        <div style="color:#c8d2e2; font-size:1rem;">
+                            Confidence: <b>{_bc:.1f}%</b></div>
+                        <div style="color:{_bacc}; font-size:1rem; font-weight:800;
+                                    margin-top:6px; letter-spacing:1.5px;">
+                            Grade: {_br['trade_grade']}</div>
+                    </div>""", unsafe_allow_html=True)
+
+
+                with _bs2:
+                    st.metric("💵 السعر", fmt_price(_bprice, _bp))
+                    if _blv:
+                        st.metric("🛑 SL", fmt_price(_blv["stop_loss"], _bp),
+                                  help=_blv.get("sources", {}).get("sl", ""))
+                        st.metric("🎯 TP1", fmt_price(_blv["target1"], _bp),
+                                  help=_blv.get("sources", {}).get("tp1", ""))
+                        st.metric("🎯 TP2", fmt_price(_blv["target2"], _bp),
+                                  help=_blv.get("sources", {}).get("tp2", ""))
+                        st.metric("🎯 TP3", fmt_price(_blv["target3"], _bp),
+                                  help=_blv.get("sources", {}).get("tp3", ""))
+
+
+                if _blv:
+                    _rr1 = _blv["risk_reward_1"]; _rr2 = _blv["risk_reward_2"]
+                    _rr3 = _blv["risk_reward_3"]
+                    _src = _blv.get("sources", {})
                     st.markdown(
-                        f'<div style="margin-top:10px; padding:8px 14px; '
-                        f'background:#f5c87a18; border-left:3px solid #f5c87a; '
-                        f'border-radius:8px; color:#f5c87a; font-size:0.82rem;">'
-                        f'🔒 <b>سبب عدم الاجتياز:</b> {_gate_msg} — '
-                        f'انتظر تحسّن الشروط قبل الدخول</div>',
+                        f'<div style="margin-top:10px; display:flex; gap:6px; flex-wrap:wrap;">'
+                        f'<span style="background:rgba(245,122,122,0.15); padding:5px 12px; '
+                        f'border-radius:16px; color:#f57a7a; font-size:0.78rem; '
+                        f'border:1px solid rgba(245,122,122,0.35); font-weight:600;">'
+                        f'🛑 SL: {_src.get("sl","—")}</span>'
+                        f'<span style="background:rgba(230,200,124,0.15); padding:5px 12px; '
+                        f'border-radius:16px; color:#e6c87c; font-size:0.78rem; '
+                        f'border:1px solid rgba(230,200,124,0.35);">'
+                        f'RR1 1:{_rr1:.2f}</span>'
+                        f'<span style="background:rgba(124,212,160,0.12); padding:5px 12px; '
+                        f'border-radius:16px; color:#7cd4a0; font-size:0.78rem; '
+                        f'border:1px solid rgba(124,212,160,0.35);">'
+                        f'RR2 1:{_rr2:.2f}</span>'
+                        f'<span style="background:rgba(124,212,160,0.12); padding:5px 12px; '
+                        f'border-radius:16px; color:#7cd4a0; font-size:0.78rem; '
+                        f'border:1px solid rgba(124,212,160,0.35);">'
+                        f'RR3 1:{_rr3:.2f}</span>'
+                        f'</div>',
                         unsafe_allow_html=True)
 
 
-            _setup = (_br.get("filter_results") or {}).get("Setups")
-            if _setup: st.caption(f"🧩 النماذج: {_setup['msg']}")
-            with st.expander("📊 الفوليوم بروفايل"):
-                volume_profile_chart(_br.get("df"), _bp)
+                    if not _gate_ok and _gate_msg:
+                        st.markdown(
+                            f'<div style="margin-top:10px; padding:8px 14px; '
+                            f'background:#f5c87a18; border-left:3px solid #f5c87a; '
+                            f'border-radius:8px; color:#f5c87a; font-size:0.82rem;">'
+                            f'🔒 <b>سبب عدم الاجتياز:</b> {_gate_msg} — '
+                            f'انتظر تحسّن الشروط قبل الدخول</div>',
+                            unsafe_allow_html=True)
 
 
-            st.markdown("---")
+                _setup = (_br.get("filter_results") or {}).get("Setups")
+                if _setup: st.caption(f"🧩 النماذج: {_setup['msg']}")
+                with st.expander("📊 الفوليوم بروفايل"):
+                    volume_profile_chart(_br.get("df"), _bp)
 
 
-else:
-    st.markdown('<div class="section-title">🏆 الصفقات القوية</div>',
-                unsafe_allow_html=True)
-    st.info(f"🎯 اضغط **'أعثر على {MAX_STRONG_TRADES} صفقات قوية'** أعلاه لبدء البحث "
-            f"في الأزواج المختارة ({len(selected_pairs)}). سيتم عرض أفضل {MAX_STRONG_TRADES} "
-            f"إشارات (العابرة للبوابة أولاً ثم الأقوى).")
+                st.markdown("---")
 
 
-
-
-st.markdown('<div class="section-title">🏆 التقييم المرتب</div>', unsafe_allow_html=True)
-st.caption("اليومي ← 4H ← المنطقة ← سحب السيولة ← MSS ← دخول FVG")
-if st.button("🏆 قيّم الصفقات", key="btn_rank", disabled=not selected_pairs):
-    if st.session_state.economic_events is None:
-        st.session_state.economic_events = get_fmp_economic_calendar()
-    found = []
-    with st.spinner("جاري التقييم..."):
-        for pair in selected_pairs:
-            data = get_historical_data(PAIRS[pair], "6mo", "4h")
-            if data is None or news_time_block(st.session_state.economic_events or [], pair)[0]:
-                continue
-            t = ranked_evaluation(data.iloc[:-1])
-            if t:
-                found.append({"الزوج": pair, "التقييم": t["grade"], "النقاط": t["score"],
-                              "الأمر": "BUY LIMIT" if t["d"] == 1 else "SELL LIMIT",
-                              "الدخول": fmt_price(t["entry"], pair),
-                              "SL": fmt_price(t["sl"], pair), "TP": fmt_price(t["tp"], pair),
-                              "RR": round(t["rr"], 2),
-                              "ينقصها": "، ".join(k for k, ok in t["extra"].items() if not ok) or "—"})
-    if found:
-        st.dataframe(pd.DataFrame(found).sort_values("النقاط", ascending=False), hide_index=True)
     else:
-        st.info("لا توجد صفقة اجتازت الشروط الأساسية.")
-if st.button("🧪 اختبر الدقة على الماضي", key="btn_bt", disabled=not selected_pairs):
-    allres = []
-    with st.spinner("الاختبار قد يأخذ دقيقة لكل زوج..."):
-        for pair in selected_pairs:
-            data = get_historical_data(PAIRS[pair], "2y", "4h")
-            if data is not None:
-                allres += backtest_ranked(data.iloc[:-1])
-    if allres:
-        r = pd.DataFrame(allres, columns=["التقييم", "R"])
-        stats = r.groupby("التقييم")["R"].agg(
-            عدد="size", نسبة_الربح=lambda x: round((x > 0).mean() * 100, 1),
-            متوسط_R="mean", مجموع_R="sum").round(2)
-        st.dataframe(stats)
-        st.caption("بدون سبريد أو عمولة. أقل من 30 صفقة في أي تقييم لا يكفي للحكم.")
-    else:
-        st.info("لم تظهر صفقات في الفترة المتاحة.")
+        st.markdown('<div class="section-title">🏆 الصفقات القوية</div>',
+                    unsafe_allow_html=True)
+        st.info(f"🎯 اضغط **'أعثر على {MAX_STRONG_TRADES} صفقات قوية'** أعلاه لبدء البحث "
+                f"في الأزواج المختارة ({len(selected_pairs)}). سيتم عرض أفضل {MAX_STRONG_TRADES} "
+                f"إشارات (العابرة للبوابة أولاً ثم الأقوى).")
 
 
-# ═══════════════════════════════════════════════
-# PENDING ORDERS
-# ═══════════════════════════════════════════════
-st.markdown('<div class="section-title">⏳ الصفقات المعلقة</div>', unsafe_allow_html=True)
-if st.button("⏳ استخرج الصفقات المعلقة", key="btn_pending", disabled=not selected_pairs):
-    with st.spinner("جاري حساب الأوامر المعلقة..."):
+
+
+with tab_rank:
+    st.markdown('<div class="section-title">🏆 التقييم المرتب</div>', unsafe_allow_html=True)
+    st.caption("اليومي ← 4H ← المنطقة ← سحب السيولة ← MSS ← دخول FVG")
+    if st.button("🏆 قيّم الصفقات", key="btn_rank", disabled=not selected_pairs):
         if st.session_state.economic_events is None:
             st.session_state.economic_events = get_fmp_economic_calendar()
-        st.session_state.pending_orders = (
-            find_pending_orders(selected_pairs),
-            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
-_pend = st.session_state.get("pending_orders")
-if _pend:
-    rows, made_at = _pend
-    if rows:
-        st.dataframe(pd.DataFrame(rows), hide_index=True)
-        st.caption(f"حُسبت في {made_at}. ألغِ الأمر لو لم يتفعّل خلال 24 ساعة، "
-                   "أو لو وصل السعر إلى SL أو TP1 قبل الدخول.")
-    else:
-        st.info("لا توجد أوامر معلقة مناسبة للأزواج المختارة حالياً.")
+        found = []
+        with st.spinner("جاري التقييم..."):
+            for pair in selected_pairs:
+                data = get_historical_data(PAIRS[pair], "6mo", "4h")
+                if data is None or news_time_block(st.session_state.economic_events or [], pair)[0]:
+                    continue
+                t = ranked_evaluation(data.iloc[:-1])
+                if t:
+                    found.append({"الزوج": pair, "التقييم": t["grade"], "النقاط": t["score"],
+                                  "الأمر": "BUY LIMIT" if t["d"] == 1 else "SELL LIMIT",
+                                  "الدخول": fmt_price(t["entry"], pair),
+                                  "SL": fmt_price(t["sl"], pair), "TP": fmt_price(t["tp"], pair),
+                                  "RR": round(t["rr"], 2),
+                                  "ينقصها": "، ".join(k for k, ok in t["extra"].items() if not ok) or "—"})
+        if found:
+            st.dataframe(pd.DataFrame(found).sort_values("النقاط", ascending=False), hide_index=True)
+        else:
+            st.info("لا توجد صفقة اجتازت الشروط الأساسية.")
+    if st.button("🧪 اختبر الدقة على الماضي", key="btn_bt", disabled=not selected_pairs):
+        allres = []
+        with st.spinner("الاختبار قد يأخذ دقيقة لكل زوج..."):
+            for pair in selected_pairs:
+                data = get_historical_data(PAIRS[pair], "2y", "4h")
+                if data is not None:
+                    allres += backtest_ranked(data.iloc[:-1])
+        if allres:
+            r = pd.DataFrame(allres, columns=["التقييم", "R"])
+            stats = r.groupby("التقييم")["R"].agg(
+                عدد="size", نسبة_الربح=lambda x: round((x > 0).mean() * 100, 1),
+                متوسط_R="mean", مجموع_R="sum").round(2)
+            st.dataframe(stats)
+            st.caption("بدون سبريد أو عمولة. أقل من 30 صفقة في أي تقييم لا يكفي للحكم.")
+        else:
+            st.info("لم تظهر صفقات في الفترة المتاحة.")
 
 
-st.markdown('<div class="section-title">🧩 نماذج الدخول</div>', unsafe_allow_html=True)
-if st.button("🧩 افحص النماذج", key="btn_setups", disabled=not selected_pairs):
-    with st.spinner("جاري فحص الفريمات..."):
-        st.session_state.setups = find_setups(selected_pairs)
-if st.session_state.get("setups"):
-    rows, checks = st.session_state.setups
-    if rows: st.dataframe(pd.DataFrame(rows), hide_index=True)
-    else: st.info("لا يوجد نموذج مكتمل حالياً.")
-    for x in checks:
-        total = len(x["steps"])
-        with st.expander(f"{x['pair']} · {x['side']} · {x['name']} · {x['done']}/{total}"):
-            for i, (tf, text) in enumerate(x["steps"]):
-                st.write(f"{'✅' if i < x['done'] else '⬜'} {tf}: {text}")
+with tab_pend:
+    # ═══════════════════════════════════════════════
+    # PENDING ORDERS
+    # ═══════════════════════════════════════════════
+    st.markdown('<div class="section-title">⏳ الصفقات المعلقة</div>', unsafe_allow_html=True)
+    if st.button("⏳ استخرج الصفقات المعلقة", key="btn_pending", disabled=not selected_pairs):
+        with st.spinner("جاري حساب الأوامر المعلقة..."):
+            if st.session_state.economic_events is None:
+                st.session_state.economic_events = get_fmp_economic_calendar()
+            st.session_state.pending_orders = (
+                find_pending_orders(selected_pairs),
+                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+    _pend = st.session_state.get("pending_orders")
+    if _pend:
+        rows, made_at = _pend
+        if rows:
+            st.dataframe(pd.DataFrame(rows), hide_index=True)
+            st.caption(f"حُسبت في {made_at}. ألغِ الأمر لو لم يتفعّل خلال 24 ساعة، "
+                       "أو لو وصل السعر إلى SL أو TP1 قبل الدخول.")
+        else:
+            st.info("لا توجد أوامر معلقة مناسبة للأزواج المختارة حالياً.")
+
+
+with tab_setup:
+    st.markdown('<div class="section-title">🧩 نماذج الدخول</div>', unsafe_allow_html=True)
+    if st.button("🧩 افحص النماذج", key="btn_setups", disabled=not selected_pairs):
+        with st.spinner("جاري فحص الفريمات..."):
+            st.session_state.setups = find_setups(selected_pairs)
+    if st.session_state.get("setups"):
+        rows, checks = st.session_state.setups
+        if rows: st.dataframe(pd.DataFrame(rows), hide_index=True)
+        else: st.info("لا يوجد نموذج مكتمل حالياً.")
+        for x in checks:
+            total = len(x["steps"])
+            with st.expander(f"{x['pair']} · {x['side']} · {x['name']} · {x['done']}/{total}"):
+                for i, (tf, text) in enumerate(x["steps"]):
+                    st.write(f"{'✅' if i < x['done'] else '⬜'} {tf}: {text}")
 
 
 # ═══════════════════════════════════════════════
