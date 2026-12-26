@@ -2699,6 +2699,16 @@ def generate_signal(df, current_price, pair_name, symbol,
     elif mtf == "BEARISH": sell += 8; buy -= 4
     if wk == "BULLISH": buy += 5; sell -= 3
     elif wk == "BEARISH": sell += 5; buy -= 3
+    # نماذج الدخول المكتملة (لا تدخل في الباك تست لأنها تقرأ بيانات حية)
+    setups = []
+    if not skip_external_filters:
+        setups, _ = find_setups([pair_name])
+        for side in ("BUY", "SELL"):
+            n = sum(r["الأمر"].startswith(side) for r in setups)
+            if n:
+                pts = min(6 * n, SETUP_MAX_BONUS)
+                if side == "BUY": buy += pts
+                else: sell += pts
     buy, sell = clamp(buy, 0, 100), clamp(sell, 0, 100)
     gap = abs(buy - sell)
     cand_dir = "BUY" if buy > sell else "SELL"
@@ -2790,6 +2800,10 @@ def generate_signal(df, current_price, pair_name, symbol,
         ntb, ntm = news_time_block(st.session_state.get("economic_events") or [], pair_name)
         flt["News Window"] = {"pass": not ntb, "msg": ntm or "لا خبر"}
         if ntb: ap = False; br_ = br_ or ntm
+    if not skip_external_filters:
+        names = " | ".join(f"{r['النموذج']} ({r['الأمر'].split()[0]})" for r in setups)
+        flt["Setups"] = {"pass": not any(not r["الأمر"].startswith(cand) for r in setups),
+                         "msg": names or "لا يوجد نموذج مكتمل"}
     mo, mm = is_market_open(pair_name)
     flt["Market Open"] = {"pass": mo, "msg": mm}
     if not mo and not skip_external_filters: ap = False; br_ = br_ or mm
@@ -3276,12 +3290,16 @@ def find_pending_orders(selected_pairs):
                     "TP3": fmt_price(lv["target3"], pair),
                     "RR1": round(lv["risk_reward_1"], 2),
                     "المستوى": src,
+                    "النماذج": flt.get("Setups", {}).get("msg", ""),
                     "الثقة": round(res["confidence"], 1),
                     "البوابة": "✅" if res["confidence"] >= MIN_EMIT_CONFIDENCE else "⚠️"})
         except Exception:
             logging.exception("pending order failed: %s", pair)
     rows.sort(key=lambda r: -r["الثقة"])
     return rows
+
+
+SETUP_MAX_BONUS = 12   # أقصى نقاط تضيفها النماذج لاتجاه واحد
 
 
 def _mirror(df):
@@ -3311,31 +3329,39 @@ def _bull_choch(df):
     return found
 
 
-def _bull_sweep_mss_fvg(df, level=None):
-    """سحب سيولة تحت قاع ← MSS ← FVG لم يُلمس بعد."""
+def _bull_sweep_mss_fvg(df, level=None, need_bos=False):
+    """سحب سيولة ← MSS ← (BOS) ← FVG. يرجّع أبعد مرحلة وصلت لها."""
     w = find_confirmed_swings(df, 2)
     h, l, c = (w[k].to_numpy(float) for k in ("high", "low", "close"))
     n = len(w)
     highs = [i - 2 for i in np.flatnonzero(w["swing_high"].to_numpy(bool))]
     lows = [i - 2 for i in np.flatnonzero(w["swing_low"].to_numpy(bool))]
+    best = {"done": 0}
     for s in range(n - 3, max(n - 60, 5), -1):
         ref = level
         if ref is None:
             prior = [x for x in lows if x + 2 < s]
             ref = l[prior[-1]] if prior else None
-        # ذيل تحت المستوى وإغلاق فوقه، وهو أدنى قاع من وقتها
         if ref is None or not (l[s] < ref < c[s]) or l[s:].min() < l[s]: continue
-        ph = [x for x in highs if x < s and x + 2 <= s]
-        if not ph: continue
-        mss = next((i for i in range(s + 1, n) if c[i] > h[ph[-1]]), None)
-        if mss is None: continue
-        for k in range(min(mss + 1, n - 1), s + 1, -1):
-            if l[k] > h[k - 2]:
-                touched = k + 1 < n and l[k + 1:].min() <= l[k]
-                if not touched:
-                    return {"low": float(h[k - 2]), "high": float(l[k]),
-                            "sweep": float(l[s]), "top": float(h[s:].max())}
-    return None
+        st_ = {"done": 1, "sweep": float(l[s])}
+        ph = [x for x in highs if x + 2 <= s and x < s]
+        mss = next((i for i in range(s + 1, n) if c[i] > h[ph[-1]]), None) if ph else None
+        if mss is not None:
+            st_["done"], last = 2, mss
+            if need_bos:
+                last = None
+                for x in (x for x in highs if x >= mss):
+                    last = next((i for i in range(x + 3, n) if c[i] > h[x]), None)
+                    if last is not None: break
+                if last is not None: st_["done"] = 3
+            if last is not None:
+                for k in range(min(last + 1, n - 1), s + 1, -1):
+                    if l[k] > h[k - 2] and not (k + 1 < n and l[k + 1:].min() <= l[k]):
+                        st_.update(done=4 if need_bos else 3, low=float(h[k - 2]),
+                                   high=float(l[k]), top=float(h[s:].max()))
+                        break
+        if st_["done"] > best["done"]: best = st_
+    return best
 
 
 def _order(pair, name, d, entry, sl, tp, price):
@@ -3348,7 +3374,8 @@ def _order(pair, name, d, entry, sl, tp, price):
 
 
 def find_setups(selected_pairs):
-    rows, stages = [], []
+    """يبحث عن شروط كل نموذج على فريماته بالترتيب."""
+    rows, checks = [], []
     for pair in selected_pairs:
         try:
             sym = PAIRS[pair]
@@ -3358,67 +3385,148 @@ def find_setups(selected_pairs):
             for d in (1, -1):
                 side = "شراء" if d == 1 else "بيع"
                 view = (lambda x: x) if d == 1 else _mirror
-                # ── 1) H4 ← M15 ← M1
+                top, bot = ("قمة", "قاع") if d == 1 else ("قاع", "قمة")
+
+                def report(name, steps, done):
+                    checks.append({"pair": pair, "side": side, "name": name,
+                                   "steps": steps, "done": done})
+
+                # ── 1) H4 ← 15m ← 1m
                 if h4 is not None and m15 is not None:
+                    done = 0
                     a = view(h4.iloc[:-1])
                     z = _bull_choch(a)
                     if z:
-                        stage = "منتظر الرجوع لمنطقة H4"
+                        done = 1
                         b = view(m15.iloc[:-1])
                         b = b[b.index >= a.index[z[0]] + pd.Timedelta(hours=4)]
                         tap = b.index[b["low"] <= z[2]]
                         if len(tap):
-                            stage = "لمس H4، منتظر CHoCH على 15m"
+                            done = 2
                             b2 = b[b.index >= tap[0] - pd.Timedelta(hours=6)]
                             y = _bull_choch(b2) if len(b2) > 10 else None
                             if y and b2.index[y[0]] >= tap[0]:
-                                stage = "منتظر الرجوع لمنطقة 15m"
+                                done = 3
                                 if m1 is not None:
                                     e = view(m1.iloc[:-1])
                                     e = e[e.index >= b2.index[y[0]] + pd.Timedelta(minutes=15)]
                                     t1 = e.index[e["low"] <= y[2]]
                                     if len(t1):
-                                        stage = "لمس 15m، منتظر CHoCH على 1m"
+                                        done = 4
                                         e2 = e[e.index >= t1[0] - pd.Timedelta(minutes=45)]
                                         x = _bull_choch(e2) if len(e2) > 10 else None
                                         if (x and e2.index[x[0]] >= t1[0]
                                                 and len(e2) - x[0] <= 10):
-                                            stage = "✅ تأكيد 1m"
-                                            entry = float(e2["close"].iloc[-1])
-                                            target = float(a["high"].iloc[z[0]:].max())
-                                            r = _order(pair, "H4→15m→1m", d, entry * d,
-                                                       y[1] * d, target * d, False)
+                                            done = 5
+                                            r = _order(pair, "H4→15m→1m", d,
+                                                       float(e2["close"].iloc[-1]) * d, y[1] * d,
+                                                       float(a["high"].iloc[z[0]:].max()) * d, False)
                                             if r: rows.append(r)
-                        stages.append({"الزوج": pair, "الاتجاه": side, "المرحلة": stage})
+                    report("H4→15m→1m", [("4H", "CHoCH وتحديد المنطقة"),
+                                         ("15m", "رجوع السعر لمنطقة H4"),
+                                         ("15m", "CHoCH وتحديد المنطقة"),
+                                         ("1m", "رجوع السعر لمنطقة 15m"),
+                                         ("1m", "CHoCH = دخول")], done)
                 # ── 2) FVG 50%
                 if m15 is not None:
-                    a = view(m15.iloc[:-1])
-                    f = _bull_sweep_mss_fvg(a)
-                    if f:
-                        entry = (f["low"] + f["high"]) / 2
-                        gap = f["high"] - f["low"]
+                    f = _bull_sweep_mss_fvg(view(m15.iloc[:-1]), need_bos=True)
+                    if f["done"] == 4:
+                        entry, gap = (f["low"] + f["high"]) / 2, f["high"] - f["low"]
                         r = _order(pair, "FVG 50%", d, entry * d,
                                    (f["low"] - 0.25 * gap) * d, f["top"] * d, True)
                         if r: rows.append(r)
-                # ── 3) سحب قمة/قاع أمس ← MSS ← FVG
+                    report("FVG 50%", [("15m", f"سحب سيولة من {bot}"), ("15m", "MSS"),
+                                       ("15m", "BOS يأكد الاتجاه"),
+                                       ("15m", "FVG لم يُلمس، الدخول عند 50%")], f["done"])
+                # ── 3) شمعة اليوم السابق على 5m
                 if m5 is not None and day is not None:
                     today = m5.index[-1].date()
                     prev = day[[t.date() < today for t in day.index]]
                     a = view(m5.iloc[:-1])
                     a = a[[t.date() == today for t in a.index]]
                     if len(prev) and len(a) > 10:
-                        y_high = float(prev["high"].iloc[-1])
-                        y_low = float(prev["low"].iloc[-1])
-                        level = y_low if d == 1 else -y_high
-                        target = y_high if d == 1 else -y_low
-                        f = _bull_sweep_mss_fvg(a, level)
-                        if f:
+                        hi_, lo_ = float(prev["high"].iloc[-1]), float(prev["low"].iloc[-1])
+                        f = _bull_sweep_mss_fvg(a, lo_ if d == 1 else -hi_)
+                        if f["done"] == 3:
                             r = _order(pair, "سيولة أمس+MSS+FVG", d, f["high"] * d,
-                                       f["sweep"] * d, target * d, True)
+                                       f["sweep"] * d, (hi_ if d == 1 else -lo_) * d, True)
                             if r: rows.append(r)
+                        report("سيولة+MSS+FVG", [("5m", f"سحب سيولة {bot} أمس"),
+                                                ("5m", "MSS"),
+                                                ("5m", "FVG، الدخول عند الرجوع لها")], f["done"])
         except Exception:
             logging.exception("setup scan failed: %s", pair)
-    return rows, stages
+    checks.sort(key=lambda x: -x["done"] / len(x["steps"]))
+    return rows, checks
+
+
+def _trend(df):
+    """اتجاه آخر كسر هيكل: 1 صاعد، -1 هابط، 0 غير واضح."""
+    if len(df) < 15: return 0
+    w = find_confirmed_swings(df, 2)
+    h, l, c = (w[k].to_numpy(float) for k in ("high", "low", "close"))
+    sh, sl = w["swing_high"].to_numpy(bool), w["swing_low"].to_numpy(bool)
+    hi = lo = None
+    t = 0
+    for i in range(len(w)):
+        if sh[i]: hi = h[i - 2]
+        if sl[i]: lo = l[i - 2]
+        if hi is not None and c[i] > hi: t = 1
+        if lo is not None and c[i] < lo: t = -1
+    return t
+
+
+def ranked_evaluation(df):
+    """تقييم مرتب من الأكبر للأصغر على شموع 4H مغلقة. يرجّع صفقة أو None."""
+    if len(df) < 200: return None
+    df = df[["open", "high", "low", "close"]].iloc[-400:]
+    daily = df.resample("1D").agg({"open": "first", "high": "max",
+                                   "low": "min", "close": "last"}).dropna()
+    d = _trend(daily.iloc[:-1])                      # 1) اليومي (شرط أساسي)
+    if d == 0: return None
+    v = df if d == 1 else _mirror(df)
+    f = _bull_sweep_mss_fvg(v)                       # 4-6) سيولة ← MSS ← FVG
+    if f["done"] < 3: return None
+    atr = float((df["high"] - df["low"]).iloc[-14:].mean())
+    entry = (f["low"] + f["high"]) / 2
+    sl = f["sweep"] - 0.1 * atr
+    tp = float(v["high"].iloc[-60:].max())
+    close = float(v["close"].iloc[-1])
+    if not (sl < entry < close and (tp - entry) / (entry - sl) >= 1.5): return None
+    mid = (tp + float(v["low"].iloc[-60:].min())) / 2
+    ema = df["close"].ewm(span=20).mean().iloc[-1] - df["close"].ewm(span=50).mean().iloc[-1]
+    extra = {"4H": _trend(df) == d, "المنطقة": entry <= mid, "الزخم": ema * d > 0}
+    score = 65 + 15 * extra["4H"] + 15 * extra["المنطقة"] + 5 * extra["الزخم"]
+    grade = "A" if score >= 95 else "B" if score >= 80 else "C"
+    return {"d": d, "entry": entry * d, "sl": sl * d, "tp": tp * d, "score": score,
+            "grade": grade, "rr": (tp - entry) / (entry - sl), "extra": extra}
+
+
+def backtest_ranked(df, wait=6, hold=60):
+    """محاكاة أمر Limit بلا رؤية للمستقبل. النتيجة بوحدة R."""
+    res, i = [], 200
+    while i < len(df) - 1:
+        t = ranked_evaluation(df.iloc[max(0, i - 399):i + 1])
+        if not t:
+            i += 1; continue
+        d, e, sl, tp = t["d"], t["entry"], t["sl"], t["tp"]
+        filled, end = None, None
+        for j in range(i + 1, min(i + 1 + wait + hold, len(df))):
+            hi, lo = float(df["high"].iloc[j]), float(df["low"].iloc[j])
+            fav, adv = (hi, lo) if d == 1 else (lo, hi)
+            if filled is None:
+                if (adv - e) * d <= 0: filled = j
+                elif j - i >= wait or (fav - tp) * d >= 0: end = j; break
+                else: continue
+            if (adv - sl) * d <= 0:                  # الوقف أولاً عند التعارض
+                res.append((t["grade"], -1.0)); end = j; break
+            if j > filled and (fav - tp) * d >= 0:
+                res.append((t["grade"], t["rr"])); end = j; break
+            if j - filled >= hold:
+                res.append((t["grade"], (float(df["close"].iloc[j]) - e) * d / abs(e - sl)))
+                end = j; break
+        i = end if end else i + 1
+    return res
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -3969,6 +4077,8 @@ if _str_res:
                         unsafe_allow_html=True)
 
 
+            _setup = (_br.get("filter_results") or {}).get("Setups")
+            if _setup: st.caption(f"🧩 النماذج: {_setup['msg']}")
             with st.expander("📊 الفوليوم بروفايل"):
                 volume_profile_chart(_br.get("df"), _bp)
 
@@ -3984,6 +4094,47 @@ else:
             f"إشارات (العابرة للبوابة أولاً ثم الأقوى).")
 
 
+
+
+st.markdown('<div class="section-title">🏆 التقييم المرتب</div>', unsafe_allow_html=True)
+st.caption("اليومي ← 4H ← المنطقة ← سحب السيولة ← MSS ← دخول FVG")
+if st.button("🏆 قيّم الصفقات", key="btn_rank", disabled=not selected_pairs):
+    if st.session_state.economic_events is None:
+        st.session_state.economic_events = get_fmp_economic_calendar()
+    found = []
+    with st.spinner("جاري التقييم..."):
+        for pair in selected_pairs:
+            data = get_historical_data(PAIRS[pair], "6mo", "4h")
+            if data is None or news_time_block(st.session_state.economic_events or [], pair)[0]:
+                continue
+            t = ranked_evaluation(data.iloc[:-1])
+            if t:
+                found.append({"الزوج": pair, "التقييم": t["grade"], "النقاط": t["score"],
+                              "الأمر": "BUY LIMIT" if t["d"] == 1 else "SELL LIMIT",
+                              "الدخول": fmt_price(t["entry"], pair),
+                              "SL": fmt_price(t["sl"], pair), "TP": fmt_price(t["tp"], pair),
+                              "RR": round(t["rr"], 2),
+                              "ينقصها": "، ".join(k for k, ok in t["extra"].items() if not ok) or "—"})
+    if found:
+        st.dataframe(pd.DataFrame(found).sort_values("النقاط", ascending=False), hide_index=True)
+    else:
+        st.info("لا توجد صفقة اجتازت الشروط الأساسية.")
+if st.button("🧪 اختبر الدقة على الماضي", key="btn_bt", disabled=not selected_pairs):
+    allres = []
+    with st.spinner("الاختبار قد يأخذ دقيقة لكل زوج..."):
+        for pair in selected_pairs:
+            data = get_historical_data(PAIRS[pair], "2y", "4h")
+            if data is not None:
+                allres += backtest_ranked(data.iloc[:-1])
+    if allres:
+        r = pd.DataFrame(allres, columns=["التقييم", "R"])
+        stats = r.groupby("التقييم")["R"].agg(
+            عدد="size", نسبة_الربح=lambda x: round((x > 0).mean() * 100, 1),
+            متوسط_R="mean", مجموع_R="sum").round(2)
+        st.dataframe(stats)
+        st.caption("بدون سبريد أو عمولة. أقل من 30 صفقة في أي تقييم لا يكفي للحكم.")
+    else:
+        st.info("لم تظهر صفقات في الفترة المتاحة.")
 
 
 # ═══════════════════════════════════════════════
@@ -4013,12 +4164,14 @@ if st.button("🧩 افحص النماذج", key="btn_setups", disabled=not sele
     with st.spinner("جاري فحص الفريمات..."):
         st.session_state.setups = find_setups(selected_pairs)
 if st.session_state.get("setups"):
-    rows, stages = st.session_state.setups
+    rows, checks = st.session_state.setups
     if rows: st.dataframe(pd.DataFrame(rows), hide_index=True)
     else: st.info("لا يوجد نموذج مكتمل حالياً.")
-    if stages:
-        with st.expander("مراحل نموذج H4→15m→1m"):
-            st.dataframe(pd.DataFrame(stages), hide_index=True)
+    for x in checks:
+        total = len(x["steps"])
+        with st.expander(f"{x['pair']} · {x['side']} · {x['name']} · {x['done']}/{total}"):
+            for i, (tf, text) in enumerate(x["steps"]):
+                st.write(f"{'✅' if i < x['done'] else '⬜'} {tf}: {text}")
 
 
 # ═══════════════════════════════════════════════
