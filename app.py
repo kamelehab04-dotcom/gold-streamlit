@@ -3134,6 +3134,71 @@ def find_strongest_trades(selected_pairs, max_trades=MAX_STRONG_TRADES):
 
 
 
+def find_pending_orders(selected_pairs):
+    """أوامر Limit (عند ارتداد) و Stop (عند اختراق) في اتجاه الإشارة فقط."""
+    rows = []
+    for pair in selected_pairs:
+        try:
+            sym = PAIRS[pair]
+            price, _ = get_spot_price(sym)
+            data = get_historical_data(sym, "6mo", "4h")
+            if price is None or data is None: continue
+            res = generate_signal(data, price, pair, sym)
+            d = res["signal"]
+            if d not in ("BUY", "SELL"): continue
+            flt = res["filter_results"]
+            if not flt.get("News Window", {}).get("pass", True): continue
+            if flt.get("Volatility", {}).get("label") == "CHAOS": continue
+            df = res["df"]
+            atr = safe_float(df["atr"].iloc[-1], 0)
+            if atr <= 0: continue
+            sign = 1 if d == "BUY" else -1
+
+            # Limit: أقرب مستوى خلف السعر
+            limits = []
+            vp = calc_volume_profile(df)
+            if vp: limits += [(vp[k], f"VP {k.upper()}") for k in ("poc", "vah", "val")]
+            limits += [(o["mid"], o["name"]) for o in find_order_block_levels(df, price, d)]
+            fibs = fib_levels_from_impulse(find_impulse_leg(df, d))
+            if fibs:
+                limits += [(fibs["retracement"][k], f"Fib {k}") for k in ("0.500", "0.618")]
+            swing_low, swing_high = latest_structure_levels(df)
+            limits.append((swing_low if d == "BUY" else swing_high, "Swing"))
+            limits = [(v, n) for v, n in limits
+                      if np.isfinite(v) and 0.3 * atr <= (price - v) * sign <= 2.0 * atr]
+
+            orders = []
+            if limits:
+                entry, src = min(limits, key=lambda x: abs(price - x[0]))
+                orders.append((f"{d} LIMIT", entry, src))
+            # Stop: اختراق آخر قمة (شراء) أو قاع (بيع)
+            brk = swing_high if d == "BUY" else swing_low
+            if np.isfinite(brk):
+                entry = brk + sign * 0.1 * atr
+                if 0.3 * atr <= (entry - price) * sign <= 2.0 * atr:
+                    orders.append((f"{d} STOP", entry, "اختراق Swing"))
+
+            for kind, entry, src in orders:
+                lv = calculate_ict_sl_tp(df, d, entry, profile_for(pair))
+                if not lv or not validate_levels(d, lv, None)[0]: continue
+                rows.append({
+                    "الزوج": pair, "الأمر": kind,
+                    "السعر الحالي": fmt_price(price, pair),
+                    "الدخول": fmt_price(entry, pair),
+                    "SL": fmt_price(lv["stop_loss"], pair),
+                    "TP1": fmt_price(lv["target1"], pair),
+                    "TP2": fmt_price(lv["target2"], pair),
+                    "TP3": fmt_price(lv["target3"], pair),
+                    "RR1": round(lv["risk_reward_1"], 2),
+                    "المستوى": src,
+                    "الثقة": round(res["confidence"], 1),
+                    "البوابة": "✅" if res["confidence"] >= MIN_EMIT_CONFIDENCE else "⚠️"})
+        except Exception:
+            logging.exception("pending order failed: %s", pair)
+    rows.sort(key=lambda r: -r["الثقة"])
+    return rows
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_fmp_economic_calendar():
     api_key = get_secret("FMP_API_KEY")
@@ -3442,6 +3507,7 @@ with hr:
     # مسح النتائج القديمة عند تغيير الاختيار
     if st.session_state.get("_last_selection") != selected_pairs:
         st.session_state.strong_trade_result = None
+        st.session_state.pending_orders = None
         st.session_state["_last_selection"] = selected_pairs
     br = st.columns([1, 1])
     with br[0]:
@@ -3695,6 +3761,28 @@ else:
             f"إشارات (العابرة للبوابة أولاً ثم الأقوى).")
 
 
+
+
+# ═══════════════════════════════════════════════
+# PENDING ORDERS
+# ═══════════════════════════════════════════════
+st.markdown('<div class="section-title">⏳ الصفقات المعلقة</div>', unsafe_allow_html=True)
+if st.button("⏳ استخرج الصفقات المعلقة", key="btn_pending", disabled=not selected_pairs):
+    with st.spinner("جاري حساب الأوامر المعلقة..."):
+        if st.session_state.economic_events is None:
+            st.session_state.economic_events = get_fmp_economic_calendar()
+        st.session_state.pending_orders = (
+            find_pending_orders(selected_pairs),
+            datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+_pend = st.session_state.get("pending_orders")
+if _pend:
+    rows, made_at = _pend
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True)
+        st.caption(f"حُسبت في {made_at}. ألغِ الأمر لو لم يتفعّل خلال 24 ساعة، "
+                   "أو لو وصل السعر إلى SL أو TP1 قبل الدخول.")
+    else:
+        st.info("لا توجد أوامر معلقة مناسبة للأزواج المختارة حالياً.")
 
 
 # ═══════════════════════════════════════════════
