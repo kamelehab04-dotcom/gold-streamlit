@@ -12,6 +12,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import concurrent.futures
 import threading
+import json
 import time
 import math
 
@@ -3531,6 +3532,116 @@ def backtest_ranked(df, wait=6, hold=60):
     return res
 
 
+SIGNALS_FILE = "signals_log.json"
+
+
+def load_signals():
+    try:
+        with open(SIGNALS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def save_signals(items):
+    with open(SIGNALS_FILE, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False)
+
+
+def track_signal(x, bars):
+    """منتظرة ← مفتوحة ← ربح/خسارة. الوقف أولاً عند التعارض."""
+    idx = bars.index
+    idx = idx.tz_convert("UTC") if idx.tz else idx.tz_localize("UTC")
+    start = pd.Timestamp(x["time"])
+    d, filled = x["d"], False
+    for t, hi, lo in zip(idx, bars["high"], bars["low"]):
+        if t < start: continue
+        fav, adv = (hi, lo) if d == 1 else (lo, hi)
+        first = False
+        if not filled:
+            if (adv - x["entry"]) * d <= 0: filled = first = True
+            elif (fav - x["tp"]) * d >= 0 or t - start > pd.Timedelta(hours=24):
+                return "ملغاة"
+            else: continue
+        if (adv - x["sl"]) * d <= 0: return "خسارة"
+        if not first and (fav - x["tp"]) * d >= 0: return "ربح"
+    return "مفتوحة" if filled else "منتظرة"
+
+
+def refresh_signals(pairs):
+    items = load_signals()
+    for x in items:
+        if x["status"] in ("منتظرة", "مفتوحة"):
+            bars = get_historical_data(PAIRS[x["pair"]], "30d", "15m")
+            if bars is not None: x["status"] = track_signal(x, bars)
+    busy = {x["pair"] for x in items if x["status"] in ("منتظرة", "مفتوحة")}
+    for pair in pairs:
+        if pair in busy: continue
+        data = get_historical_data(PAIRS[pair], "6mo", "4h")
+        t = ranked_evaluation(closed_bars(data)) if data is not None else None
+        if not t: continue
+        if any(x["pair"] == pair and abs(x["entry"] - t["entry"]) < 1e-9 for x in items):
+            continue                                  # نفس الفرصة سُجلت من قبل
+        items.append({"pair": pair, "d": t["d"], "entry": t["entry"], "sl": t["sl"],
+                      "tp": t["tp"], "grade": t["grade"], "status": "منتظرة",
+                      "time": pd.Timestamp.now("UTC").isoformat()})
+    save_signals(items)
+
+
+def signal_card(x):
+    pair, buy = x["pair"], x["d"] == 1
+    color = {"ربح": "#6fd39b", "خسارة": "#f07a7a", "ملغاة": "#9aa4bb"}.get(x["status"], "#e6c87c")
+    side = "#6fd39b" if buy else "#f07a7a"
+    boxes = "".join(
+        f'<div class="sig-box"><small>{k}</small><b>{fmt_price(x[v], pair)}</b></div>'
+        for k, v in (("الدخول", "entry"), ("وقف الخسارة", "sl"), ("الهدف", "tp")))
+    when = pd.Timestamp(x["time"]).tz_convert("Africa/Cairo").strftime("%d/%m %H:%M")
+    rr = abs(x["tp"] - x["entry"]) / abs(x["entry"] - x["sl"])
+    st.markdown(
+        f'<div class="sig" style="border-right-color:{side}"><div class="sig-row">'
+        f'<b>{pair} <span style="color:{side}">{"شراء" if buy else "بيع"}</span></b>'
+        f'<span style="color:{color}">{x["status"]}</span></div>'
+        f'<div class="sig-grid">{boxes}</div><div class="sig-row sig-foot">'
+        f'<span>{when} (القاهرة)</span><span>تقييم {x["grade"]} · عائد {rr:.1f}</span></div></div>',
+        unsafe_allow_html=True)
+
+
+def signals_tab(pairs):
+    st.markdown("""<style>
+.sig{background:#161d2e;border-right:4px solid;border-radius:6px;padding:14px;margin-bottom:12px;direction:rtl}
+.sig-row{display:flex;justify-content:space-between;gap:8px}
+.sig-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:10px 0}
+.sig-box{background:#0d1220;border-radius:4px;padding:8px;text-align:center;font-variant-numeric:tabular-nums}
+.sig-box small,.sig-foot{color:#9aa4bb;font-size:.75rem;display:flex;justify-content:center}
+.sig-foot{justify-content:space-between}
+.sig-box b{direction:ltr;display:block;font-size:.95rem}
+</style>""", unsafe_allow_html=True)
+    if st.button("⚡ تحديث الإشارات", key="btn_signals", disabled=not pairs):
+        with st.spinner("جاري التحديث..."):
+            refresh_signals(pairs)
+    items = load_signals()
+    now = pd.Timestamp.now("UTC")
+    stats = []
+    for days in (7, 14, 30):
+        done = [x for x in items if x["status"] in ("ربح", "خسارة")
+                and now - pd.Timestamp(x["time"]) <= pd.Timedelta(days=days)]
+        wins = [x for x in done if x["status"] == "ربح"]
+        net = sum(abs(x["tp"] - x["entry"]) / abs(x["entry"] - x["sl"]) for x in wins) - (len(done) - len(wins))
+        stats.append({"آخر": f"{days} يوم", "الصفقات": len(done),
+                      "نسبة الفوز": f"{len(wins) / len(done):.0%}" if done else "—",
+                      "الصافي R": round(net, 2)})
+    st.dataframe(pd.DataFrame(stats), hide_index=True)
+    market = st.radio("السوق", ["فوركس", "معادن", "كريبتو"], horizontal=True, key="sig_mkt")
+    def kind(pair):
+        base = parse_pair_currencies(pair)[0]
+        return "معادن" if base in ("XAU", "XAG") else "كريبتو" if base in ("BTC", "ETH") else "فوركس"
+    shown = [x for x in items if kind(x["pair"]) == market]
+    if not shown:
+        st.info("لا توجد إشارات بعد. اضغط تحديث الإشارات.")
+    for x in shown[::-1][:20]:
+        signal_card(x)
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_fmp_economic_calendar():
     api_key = get_secret("FMP_API_KEY")
@@ -3947,8 +4058,10 @@ if _changed:
 _str_res = st.session_state.get("strong_trade_result")
 
 
-tab_strong, tab_rank, tab_pend, tab_setup = st.tabs(
-    ["🎯 القوية", "🏆 المرتبة", "⏳ المعلقة", "🧩 النماذج"])
+tab_sig, tab_strong, tab_rank, tab_pend, tab_setup = st.tabs(
+    ["⚡ الإشارات", "🎯 القوية", "🏆 المرتبة", "⏳ المعلقة", "🧩 النماذج"])
+with tab_sig:
+    signals_tab(selected_pairs)
 with tab_strong:
     if _str_res:
         if _str_res.get("status") == "NONE":
