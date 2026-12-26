@@ -1065,6 +1065,57 @@ def calc_session_vwap(df):
 # ═══════════════════════════════════════════════════════════
 
 
+def calc_volume_profile(df, lookback=200, bins=50, value_area=0.70):
+    """POC / VAH / VAL. لو مفيش فوليوم (فوركس) يستخدم الزمن عند السعر."""
+    if df is None or len(df) < 20: return None
+    w = df.iloc[-lookback:]
+    lo, hi = float(w["low"].min()), float(w["high"].max())
+    if not np.isfinite(hi - lo) or hi <= lo: return None
+    vol = w["volume"].fillna(0).clip(lower=0).to_numpy(float)
+    real = (vol > 0).mean() >= 0.8
+    if not real: vol = np.ones(len(w))
+    edges = np.linspace(lo, hi, bins + 1)
+    hist = np.zeros(bins)
+    for l, h, v in zip(w["low"].to_numpy(float), w["high"].to_numpy(float), vol):
+        # توزيع فوليوم الشمعة على المستويات حسب نسبة التداخل
+        if h > l:
+            over = np.clip(np.minimum(edges[1:], h) - np.maximum(edges[:-1], l), 0, None)
+            hist += v * over / (h - l)
+        else:
+            hist[min(int((l - lo) / (hi - lo) * bins), bins - 1)] += v
+    poc = int(hist.argmax()); a = b = poc
+    total = hist.sum(); acc = hist[poc]
+    while acc < total * value_area and (a > 0 or b < bins - 1):
+        down = hist[a - 1] if a > 0 else -1
+        up = hist[b + 1] if b < bins - 1 else -1
+        if up >= down: b += 1; acc += hist[b]
+        else: a -= 1; acc += hist[a]
+    mids = (edges[:-1] + edges[1:]) / 2
+    return {"poc": float(mids[poc]), "vah": float(edges[b + 1]), "val": float(edges[a]),
+            "prices": mids, "hist": hist, "real_volume": bool(real)}
+
+
+def volume_profile_chart(df, pair_name):
+    vp = calc_volume_profile(df)
+    if not vp: return
+    w = df.iloc[-200:]
+    fig = make_subplots(rows=1, cols=2, shared_yaxes=True,
+                        column_widths=[0.75, 0.25], horizontal_spacing=0.01)
+    fig.add_trace(go.Candlestick(x=w.index, open=w["open"], high=w["high"],
+                                 low=w["low"], close=w["close"]), row=1, col=1)
+    fig.add_trace(go.Bar(x=vp["hist"], y=vp["prices"], orientation="h",
+                         marker_color="#e6c87c"), row=1, col=2)
+    for key, color in (("poc", "#f5c87a"), ("vah", "#7cd4a0"), ("val", "#f57a7a")):
+        fig.add_hline(y=vp[key], line_color=color, line_dash="dash",
+                      annotation_text=key.upper(), row=1, col=1)
+    fig.update_layout(template="plotly_dark", height=450, showlegend=False,
+                      xaxis_rangeslider_visible=False, margin=dict(l=5, r=5, t=10, b=5))
+    st.plotly_chart(fig, key=f"vp_{pair_name}")
+    kind = "فوليوم" if vp["real_volume"] else "زمن عند السعر (لا يوجد فوليوم لهذا الزوج)"
+    st.caption(f"POC {fmt_price(vp['poc'], pair_name)} · VAH {fmt_price(vp['vah'], pair_name)} · "
+               f"VAL {fmt_price(vp['val'], pair_name)} · المصدر: {kind}")
+
+
 def find_confirmed_swings(df, order=3):
     out = df.copy(); w = 2*order+1
     if len(out) < w:
@@ -1619,6 +1670,12 @@ def directional_score(df, pair_name, symbol, dxy_bias=None, gold_corr=None,
     if va and np.isfinite(va) and l["volume"] > va:
         if l["close"] > l["open"]: sc["BUY"]["volume"] += 20
         elif l["close"] < l["open"]: sc["SELL"]["volume"] += 20
+    vp = calc_volume_profile(df)
+    if vp:
+        if l["close"] > vp["vah"]: sc["BUY"]["volume"] += 20; rs.append("فوق VAH")
+        elif l["close"] < vp["val"]: sc["SELL"]["volume"] += 20; rs.append("تحت VAL")
+        elif l["close"] > vp["poc"]: sc["BUY"]["volume"] += 10
+        elif l["close"] < vp["poc"]: sc["SELL"]["volume"] += 10
     if dxy_bias is None: dxy_bias, _, _ = get_dxy_context()
     ui, um = get_pair_usd_context(pair_name, dxy_bias=dxy_bias)
     if ui > 0: sc["BUY"]["context"] += 25; rs.append("DXY يدعم")
@@ -1991,6 +2048,11 @@ def calculate_ict_sl_tp(df, direction, current_price, profile):
         if np.isfinite(lvl): all_levels.append((lvl, "S/R", "sr"))
 
 
+    vp = calc_volume_profile(df)
+    vp_levels = [(vp[k], f"VP {k.upper()}") for k in ("poc", "vah", "val")] if vp else []
+    all_levels.extend((lvl, nm, "vp") for lvl, nm in vp_levels)
+
+
     buffer_price = 0.15 * atr
     if direction == "BUY":
         candidates = [(lvl, nm, src) for lvl, nm, src in all_levels
@@ -2089,6 +2151,9 @@ def calculate_ict_sl_tp(df, direction, current_price, profile):
             tp_cands.append((ssl, "SSL"))
         for lvl in collect_sr_levels(df, 200):
             if lvl < current_price - 0.5 * atr: tp_cands.append((lvl, "S/R"))
+    for lvl, nm in vp_levels:
+        ahead = lvl - current_price if direction == "BUY" else current_price - lvl
+        if ahead > 0.3 * atr: tp_cands.append((lvl, nm))
     tp_cands.sort(key=lambda x: x[0], reverse=(direction == "SELL"))
 
 
@@ -3613,6 +3678,10 @@ if _str_res:
                         f'🔒 <b>سبب عدم الاجتياز:</b> {_gate_msg} — '
                         f'انتظر تحسّن الشروط قبل الدخول</div>',
                         unsafe_allow_html=True)
+
+
+            with st.expander("📊 الفوليوم بروفايل"):
+                volume_profile_chart(_br.get("df"), _bp)
 
 
             st.markdown("---")
