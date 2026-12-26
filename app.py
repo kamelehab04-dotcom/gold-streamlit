@@ -213,7 +213,9 @@ def analyze(name, df):
                 levels.append(level)
         levels += [d.high.iat[-1] if bias == 1 else d.low.iat[-1],
                    vp["poc"], vp["vah"] if bias == 1 else vp["val"]]
-        targets = sorted({x for x in levels if (x - entry) * bias >= MIN_RR * risk},
+        # a target the price has already passed is not a target any more
+        targets = sorted({x for x in levels if (x - entry) * bias >= MIN_RR * risk
+                          and (x - price) * bias > 0},
                          key=lambda x: (x - entry) * bias)
         if not targets:
             continue
