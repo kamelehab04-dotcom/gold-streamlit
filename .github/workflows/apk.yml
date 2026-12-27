@@ -63,7 +63,7 @@ jobs:
               web.getSettings().setDomStorageEnabled(true);
               web.setWebViewClient(new WebViewClient());
               setContentView(web);
-              web.loadUrl("$SITE");
+              web.loadUrl("${SITE%/}/?embed=true&embed_options=dark_theme");
             }
             @Override public void onBackPressed() {
               if (web.canGoBack()) web.goBack(); else super.onBackPressed();
