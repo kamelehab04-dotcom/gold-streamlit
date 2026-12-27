@@ -1,0 +1,77 @@
+name: Build APK
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "رابط الموقع كاملاً (https://....streamlit.app)"
+        required: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Create Android project
+        env:
+          SITE: ${{ inputs.url }}
+        run: |
+          [[ "$SITE" =~ ^https://[A-Za-z0-9._/-]+$ ]] || { echo "Bad URL"; exit 1; }
+          mkdir -p app/src/main/java/com/blackpyramid/app
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.blackpyramid.app'
+            compileSdk 34
+            defaultConfig { applicationId 'com.blackpyramid.app'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Black Pyramid"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/com/blackpyramid/app/MainActivity.java <<X
+          package com.blackpyramid.app;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+            private WebView web;
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.setWebViewClient(new WebViewClient());
+              setContentView(web);
+              web.loadUrl("$SITE");
+            }
+            @Override public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+          }
+          X
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackPyramid-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
