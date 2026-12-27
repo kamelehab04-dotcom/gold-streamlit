@@ -3548,94 +3548,143 @@ def save_signals(items):
         json.dump(items, f, ensure_ascii=False)
 
 
+def targets(x):
+    return x.get("tps") or [x["tp"]]
+
+
 def track_signal(x, bars):
-    """منتظرة ← مفتوحة ← ربح/خسارة. الوقف أولاً عند التعارض."""
+    """يرجّع (الحالة، عدد الأهداف المحققة). الوقف أولاً عند التعارض."""
     idx = bars.index
     idx = idx.tz_convert("UTC") if idx.tz else idx.tz_localize("UTC")
     start = pd.Timestamp(x["time"])
-    d, filled = x["d"], False
+    d, tps = x["d"], targets(x)
+    filled, hits = x.get("market", False), 0
     for t, hi, lo in zip(idx, bars["high"], bars["low"]):
         if t < start: continue
         fav, adv = (hi, lo) if d == 1 else (lo, hi)
         first = False
         if not filled:
             if (adv - x["entry"]) * d <= 0: filled = first = True
-            elif (fav - x["tp"]) * d >= 0 or t - start > pd.Timedelta(hours=24):
-                return "ملغاة"
+            elif (fav - tps[0]) * d >= 0 or t - start > pd.Timedelta(hours=24):
+                return "ملغاة", 0
             else: continue
-        if (adv - x["sl"]) * d <= 0: return "خسارة"
-        if not first and (fav - x["tp"]) * d >= 0: return "ربح"
-    return "مفتوحة" if filled else "منتظرة"
+        if (adv - x["sl"]) * d <= 0:
+            return ("أُغلقت" if hits else "خسارة"), hits
+        while not first and hits < len(tps) and (fav - tps[hits]) * d >= 0:
+            hits += 1
+        if hits == len(tps): return "ربح", hits
+    return ("مفتوحة" if filled else "منتظرة"), hits
+
+
+LIVE = ("منتظرة", "مفتوحة")
+
+
+def add_signal(items, pair, d, entry, sl, tps, grade, market):
+    """لا يغيّر صفقة قائمة: نفس الزوج يبقى بمستوياته الأصلية."""
+    if any(x["pair"] == pair and (x["status"] in LIVE or abs(x["entry"] - entry) < 1e-9)
+           for x in items):
+        return
+    items.append({"pair": pair, "d": d, "entry": entry, "sl": sl, "tps": tps,
+                  "grade": grade, "market": market, "status": "مفتوحة" if market else "منتظرة",
+                  "hits": 0, "time": pd.Timestamp.now("UTC").isoformat()})
+
+
+def update_open_signals(items):
+    for x in items:
+        if x["status"] in LIVE:
+            bars = get_historical_data(PAIRS[x["pair"]], "30d", "15m")
+            if bars is not None:
+                x["status"], x["hits"] = track_signal(x, bars)
+
+
+def save_strong_trades(res):
+    items = load_signals()
+    for t in (res or {}).get("trades", []):
+        r = t["result"]
+        lv = r["levels"]
+        add_signal(items, t["pair"], 1 if r["signal"] == "BUY" else -1,
+                   float(t["price"]), float(lv["stop_loss"]),
+                   [float(lv[f"target{i}"]) for i in (1, 2, 3)],
+                   "✅" if t["gate_ok"] else "⚠️", True)
+    save_signals(items)
 
 
 def refresh_signals(pairs):
     items = load_signals()
-    for x in items:
-        if x["status"] in ("منتظرة", "مفتوحة"):
-            bars = get_historical_data(PAIRS[x["pair"]], "30d", "15m")
-            if bars is not None: x["status"] = track_signal(x, bars)
-    busy = {x["pair"] for x in items if x["status"] in ("منتظرة", "مفتوحة")}
+    update_open_signals(items)
     for pair in pairs:
-        if pair in busy: continue
         data = get_historical_data(PAIRS[pair], "6mo", "4h")
         t = ranked_evaluation(closed_bars(data)) if data is not None else None
         if not t: continue
-        if any(x["pair"] == pair and abs(x["entry"] - t["entry"]) < 1e-9 for x in items):
-            continue                                  # نفس الفرصة سُجلت من قبل
-        items.append({"pair": pair, "d": t["d"], "entry": t["entry"], "sl": t["sl"],
-                      "tp": t["tp"], "grade": t["grade"], "status": "منتظرة",
-                      "time": pd.Timestamp.now("UTC").isoformat()})
+        one_r = t["entry"] + t["d"] * abs(t["entry"] - t["sl"])
+        add_signal(items, pair, t["d"], t["entry"], t["sl"], [one_r, t["tp"]], t["grade"], False)
     save_signals(items)
 
 
 def signal_card(x):
-    pair, buy = x["pair"], x["d"] == 1
-    color = {"ربح": "#6fd39b", "خسارة": "#f07a7a", "ملغاة": "#9aa4bb"}.get(x["status"], "#e6c87c")
+    pair, buy, tps, hits = x["pair"], x["d"] == 1, targets(x), x.get("hits", 0)
+    status = x["status"]
+    label = {"خسارة": "ضرب الوقف · ملغاة", "ربح": "تحققت كل الأهداف ✓",
+             "أُغلقت": f"أُغلقت بعد الهدف {hits} ✓", "ملغاة": "ملغاة قبل الدخول"}.get(status, status)
+    if status == "مفتوحة" and hits: label = f"تم الهدف {hits} ✓"
+    color = ("#f07a7a" if status == "خسارة" else "#6fd39b" if hits else
+             "#9aa4bb" if status == "ملغاة" else "#e6c87c")
     side = "#6fd39b" if buy else "#f07a7a"
+    cells = [("الدخول", x["entry"], False), ("وقف الخسارة", x["sl"], False)]
+    cells += [(f"TP{i + 1}", v, i < hits) for i, v in enumerate(tps)]
     boxes = "".join(
-        f'<div class="sig-box"><small>{k}</small><b>{fmt_price(x[v], pair)}</b></div>'
-        for k, v in (("الدخول", "entry"), ("وقف الخسارة", "sl"), ("الهدف", "tp")))
+        f'<div class="sig-box{" hit" if ok else ""}"><small>{k}{" ✓" if ok else ""}</small>'
+        f'<b>{fmt_price(v, pair)}</b></div>' for k, v, ok in cells)
     when = pd.Timestamp(x["time"]).tz_convert("Africa/Cairo").strftime("%d/%m %H:%M")
-    rr = abs(x["tp"] - x["entry"]) / abs(x["entry"] - x["sl"])
     st.markdown(
-        f'<div class="sig" style="border-right-color:{side}"><div class="sig-row">'
-        f'<b>{pair} <span style="color:{side}">{"شراء" if buy else "بيع"}</span></b>'
-        f'<span style="color:{color}">{x["status"]}</span></div>'
+        f'<div class="sig"><div class="sig-row"><b><span class="tag" style="color:{side}">'
+        f'{"شراء" if buy else "بيع"}</span> {pair}</b>'
+        f'<span class="tag" style="color:{color}">{label}</span></div>'
         f'<div class="sig-grid">{boxes}</div><div class="sig-row sig-foot">'
-        f'<span>{when} (القاهرة)</span><span>تقييم {x["grade"]} · عائد {rr:.1f}</span></div></div>',
+        f'<span>فُتحت {when}</span><span>تقييم {x["grade"]}</span></div></div>',
         unsafe_allow_html=True)
 
 
 def signals_tab(pairs):
     st.markdown("""<style>
-.sig{background:#161d2e;border-right:4px solid;border-radius:6px;padding:14px;margin-bottom:12px;direction:rtl}
-.sig-row{display:flex;justify-content:space-between;gap:8px}
-.sig-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:10px 0}
-.sig-box{background:#0d1220;border-radius:4px;padding:8px;text-align:center;font-variant-numeric:tabular-nums}
-.sig-box small,.sig-foot{color:#9aa4bb;font-size:.75rem;display:flex;justify-content:center}
-.sig-foot{justify-content:space-between}
-.sig-box b{direction:ltr;display:block;font-size:.95rem}
+.sig{background:#1a2030;border:1px solid #2a3348;border-radius:16px;padding:14px;margin-bottom:12px;direction:rtl}
+.sig-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.tag{background:#0d1220;border-radius:6px;padding:3px 10px;font-size:.8rem;font-weight:700}
+.sig-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:6px;margin:10px 0}
+.sig-box{background:#252c3f;border:1px solid transparent;border-radius:10px;padding:8px;text-align:center}
+.sig-box.hit{border-color:#6fd39b;background:#15302a;color:#6fd39b}
+.sig-box small,.sig-foot{color:#9aa4bb;font-size:.75rem;display:block}
+.sig-foot{display:flex}
+.sig-box b{direction:ltr;display:block;font-size:.95rem;font-variant-numeric:tabular-nums}
 </style>""", unsafe_allow_html=True)
     if st.button("⚡ تحديث الإشارات", key="btn_signals", disabled=not pairs):
         with st.spinner("جاري التحديث..."):
             refresh_signals(pairs)
+    signals_list()
+
+
+@st.fragment(run_every=60)
+def signals_list():
     items = load_signals()
+    update_open_signals(items)
+    save_signals(items)
     now = pd.Timestamp.now("UTC")
     stats = []
     for days in (7, 14, 30):
-        done = [x for x in items if x["status"] in ("ربح", "خسارة")
+        done = [x for x in items if (x.get("hits", 0) or x["status"] in ("خسارة", "ربح"))
                 and now - pd.Timestamp(x["time"]) <= pd.Timedelta(days=days)]
-        wins = [x for x in done if x["status"] == "ربح"]
-        net = sum(abs(x["tp"] - x["entry"]) / abs(x["entry"] - x["sl"]) for x in wins) - (len(done) - len(wins))
+        wins = [x for x in done if x["status"] != "خسارة"]
+        # الحساب على أساس إغلاق الصفقة كاملة عند TP1
+        net = sum(abs(targets(x)[0] - x["entry"]) / abs(x["entry"] - x["sl"]) for x in wins) - (len(done) - len(wins))
         stats.append({"آخر": f"{days} يوم", "الصفقات": len(done),
                       "نسبة الفوز": f"{len(wins) / len(done):.0%}" if done else "—",
                       "الصافي R": round(net, 2)})
     st.dataframe(pd.DataFrame(stats), hide_index=True)
-    market = st.radio("السوق", ["فوركس", "معادن", "كريبتو"], horizontal=True, key="sig_mkt")
+    market = st.radio("السوق", ["الكل", "فوركس", "معادن", "كريبتو"], horizontal=True, key="sig_mkt")
     def kind(pair):
         base = parse_pair_currencies(pair)[0]
         return "معادن" if base in ("XAU", "XAG") else "كريبتو" if base in ("BTC", "ETH") else "فوركس"
-    shown = [x for x in items if kind(x["pair"]) == market]
+    shown = [x for x in items if market in ("الكل", kind(x["pair"]))]
     if not shown:
         st.info("لا توجد إشارات بعد. اضغط تحديث الإشارات.")
     for x in shown[::-1][:20]:
@@ -3902,7 +3951,9 @@ st.markdown("""<style>
 :root{--ink:#0d1220;--stone:#161d2e;--line:#2a3348;--gold:#e6c87c;--text:#edf0f7;--mute:#9aa4bb}
 .stApp{background:var(--ink);color:var(--text)}
 .stApp p,.stApp label,.stApp button,.stApp h1,.stApp h2,.stApp h3,.hero,.section-title{font-family:'IBM Plex Sans Arabic',Tahoma,sans-serif}
-.block-container{max-width:1050px;padding:3.5rem 1rem 3rem}
+.brand{display:flex;align-items:center;gap:10px;direction:ltr;color:var(--gold)}
+.brand img{width:44px;height:44px;border-radius:10px;object-fit:cover}
+.block-container{max-width:760px;padding:3.5rem 1rem 3rem}
 [data-testid="stMarkdownContainer"],[data-testid="stWidgetLabel"],[data-testid="stCaptionContainer"]{direction:rtl;text-align:right}
 .hero{background:var(--stone);border:0;border-bottom:3px solid var(--gold);border-radius:4px 4px 0 0;box-shadow:none;text-align:center}
 .hero::before{display:none}
@@ -3930,126 +3981,96 @@ div[data-testid="stMetricValue"]{font-size:1.35rem;font-variant-numeric:tabular-
 # HERO
 # ═══════════════════════════════════════════════
 _logo = load_logo_b64()
-hl, hr = st.columns([1.15, 1.6])
-with hl:
-    if _logo:
-        st.markdown(f"""
-        <div class="hero">
-            <img src="data:image/png;base64,{_logo}" alt="BP"
-                 style="width: 190px; max-width: 100%; height: auto;
-                        display: block; filter: drop-shadow(0 6px 20px rgba(230,200,124,0.3));">
-            <div class="hero-sub" style="margin-top: 8px;">
-                Institutional Analysis Terminal
-                <span class="hero-badge">{APP_VERSION}</span>
-                <span class="hero-badge-mode">{MODE.upper()}</span>
-                <span class="hero-badge-gate">GATE ≥ {MIN_EMIT_CONFIDENCE:.0f}%</span>
-            </div>
-        </div>""", unsafe_allow_html=True)
-    else:
-        st.markdown(f"""
-        <div class="hero">
-            <div class="hero-title">▲ BLACK PYRAMID</div>
-            <div class="hero-sub" style="margin-top: 8px;">
-                Institutional Analysis Terminal
-                <span class="hero-badge">{APP_VERSION}</span>
-                <span class="hero-badge-mode">{MODE.upper()}</span>
-                <span class="hero-badge-gate">GATE ≥ {MIN_EMIT_CONFIDENCE:.0f}%</span>
-            </div>
-        </div>""", unsafe_allow_html=True)
+_img = (f'<img src="data:image/png;base64,{_logo}" alt="logo">' if _logo else "<span>▲</span>")
+with st.container(horizontal=True, vertical_alignment="center",
+                  horizontal_alignment="distribute"):
+    st.markdown(f'<div class="brand">{_img}<b>BLACK PYRAMID</b></div>',
+                unsafe_allow_html=True, width="content")
+    gear = st.popover("⚙️", help="الإعدادات")
+with gear:
+    st.markdown("**مفاتيح المصادر**")
+    st.caption("أدخل مفاتيح API لجلب البيانات من مصادر إضافية. "
+               "يتم الحفظ في الجلسة الحالية فقط (Session).")
 
 
-with hr:
-    st.markdown('<div style="height: 32px;"></div>', unsafe_allow_html=True)
-    mode_sel = st.radio("💱 العملات المراد تحليلها",
-                        ["كل الأزواج", "حسب العملة", "أزواج محددة"],
-                        horizontal=True, key="sel_mode")
-    if mode_sel == "حسب العملة":
-        ccys = st.multiselect("اختر العملات",
-                              list(CENTRAL_BANK_RATES) + ["XAU", "XAG", "BTC", "ETH"],
-                              default=["USD"], key="sel_ccys")
-        selected_pairs = [p for p in PAIRS
-                          if set(parse_pair_currencies(p)) & set(ccys)]
-    elif mode_sel == "أزواج محددة":
-        selected_pairs = st.multiselect("اختر الأزواج", list(PAIRS),
-                                        default=["XAU/USD (Gold)", "EUR/USD"],
-                                        key="sel_pairs")
-    else:
-        selected_pairs = list(PAIRS)
-    st.caption(f"عدد الأزواج المختارة: {len(selected_pairs)}")
-    # مسح النتائج القديمة عند تغيير الاختيار
-    if st.session_state.get("_last_selection") != selected_pairs:
-        st.session_state.strong_trade_result = None
-        st.session_state.pending_orders = None
-        st.session_state.setups = None
-        st.session_state["_last_selection"] = selected_pairs
-    br = st.columns([1, 1])
-    with br[0]:
-        if st.button("🔄 تحديث", width="stretch", key="btn_ref"):
-            st.session_state.economic_events = get_fmp_economic_calendar()
-            st.cache_data.clear()
-            st.toast("✅ تم التحديث")
-    with br[1]:
-        if st.button(f"🎯 أعثر على {MAX_STRONG_TRADES} صفقات قوية", width="stretch", key="btn_strong",
-                     disabled=not selected_pairs):
-            with st.spinner(f"🔍 جاري البحث عن أفضل {MAX_STRONG_TRADES} صفقات..."):
-                if st.session_state.economic_events is None:
-                    st.session_state.economic_events = get_fmp_economic_calendar()
-                st.session_state.strong_trade_result = find_strongest_trades(
-                    selected_pairs, max_trades=MAX_STRONG_TRADES)
-            st.rerun()
+    if "_td_api_input" not in st.session_state:
+        st.session_state._td_api_input = get_secret("TWELVE_API_KEY", "")
+    if "_fmp_api_input" not in st.session_state:
+        st.session_state._fmp_api_input = get_secret("FMP_API_KEY", "")
 
 
+    kc1, kc2 = st.columns(2)
+    with kc1:
+        td_val = st.text_input(
+            "TwelveData API Key",
+            type="password",
+            key="_td_api_input",
+            placeholder="مفتاح TwelveData للأسعار",
+            help="بديل مجاني: yfinance (مدمج). TwelveData يعطي دقة أعلى للفوركس.")
+        _td_status = "✅ نشط" if td_val else "⚪ غير مفعّل (يستخدم yfinance)"
+        st.caption(f"الحالة: {_td_status}")
 
 
-# ═══════════════════════════════════════════════
-# API KEYS SECTION
-# ═══════════════════════════════════════════════
-st.markdown('<div class="section-title">🔑 مفاتيح المصادر <span>API Keys · Data Sources</span></div>',
-            unsafe_allow_html=True)
-st.caption("أدخل مفاتيح API لجلب البيانات من مصادر إضافية. "
-           "يتم الحفظ في الجلسة الحالية فقط (Session).")
+    with kc2:
+        fmp_val = st.text_input(
+            "FMP API Key",
+            type="password",
+            key="_fmp_api_input",
+            placeholder="مفتاح Financial Modeling Prep للتقويم",
+            help="مطلوب فقط لجلب التقويم الاقتصادي.")
+        _fmp_status = "✅ نشط" if fmp_val else "⚪ غير مفعّل"
+        st.caption(f"الحالة: {_fmp_status}")
 
 
-if "_td_api_input" not in st.session_state:
-    st.session_state._td_api_input = get_secret("TWELVE_API_KEY", "")
-if "_fmp_api_input" not in st.session_state:
-    st.session_state._fmp_api_input = get_secret("FMP_API_KEY", "")
+    _changed = False
+    if td_val != st.session_state.get("TWELVE_API_KEY", ""):
+        st.session_state.TWELVE_API_KEY = td_val
+        _changed = True
+    if fmp_val != st.session_state.get("FMP_API_KEY", ""):
+        st.session_state.FMP_API_KEY = fmp_val
+        _changed = True
+    if _changed:
+        st.cache_data.clear()
 
 
-kc1, kc2 = st.columns(2)
-with kc1:
-    td_val = st.text_input(
-        "TwelveData API Key",
-        type="password",
-        key="_td_api_input",
-        placeholder="مفتاح TwelveData للأسعار",
-        help="بديل مجاني: yfinance (مدمج). TwelveData يعطي دقة أعلى للفوركس.")
-    _td_status = "✅ نشط" if td_val else "⚪ غير مفعّل (يستخدم yfinance)"
-    st.caption(f"الحالة: {_td_status}")
-
-
-with kc2:
-    fmp_val = st.text_input(
-        "FMP API Key",
-        type="password",
-        key="_fmp_api_input",
-        placeholder="مفتاح Financial Modeling Prep للتقويم",
-        help="مطلوب فقط لجلب التقويم الاقتصادي.")
-    _fmp_status = "✅ نشط" if fmp_val else "⚪ غير مفعّل"
-    st.caption(f"الحالة: {_fmp_status}")
-
-
-_changed = False
-if td_val != st.session_state.get("TWELVE_API_KEY", ""):
-    st.session_state.TWELVE_API_KEY = td_val
-    _changed = True
-if fmp_val != st.session_state.get("FMP_API_KEY", ""):
-    st.session_state.FMP_API_KEY = fmp_val
-    _changed = True
-if _changed:
-    st.cache_data.clear()
-
-
+mode_sel = st.radio("💱 العملات المراد تحليلها",
+                    ["كل الأزواج", "حسب العملة", "أزواج محددة"],
+                    horizontal=True, key="sel_mode")
+if mode_sel == "حسب العملة":
+    ccys = st.multiselect("اختر العملات",
+                          list(CENTRAL_BANK_RATES) + ["XAU", "XAG", "BTC", "ETH"],
+                          default=["USD"], key="sel_ccys")
+    selected_pairs = [p for p in PAIRS
+                      if set(parse_pair_currencies(p)) & set(ccys)]
+elif mode_sel == "أزواج محددة":
+    selected_pairs = st.multiselect("اختر الأزواج", list(PAIRS),
+                                    default=["XAU/USD (Gold)", "EUR/USD"],
+                                    key="sel_pairs")
+else:
+    selected_pairs = list(PAIRS)
+st.caption(f"عدد الأزواج المختارة: {len(selected_pairs)}")
+# مسح النتائج القديمة عند تغيير الاختيار
+if st.session_state.get("_last_selection") != selected_pairs:
+    st.session_state.strong_trade_result = None
+    st.session_state.pending_orders = None
+    st.session_state.setups = None
+    st.session_state["_last_selection"] = selected_pairs
+br = st.columns([1, 1])
+with br[0]:
+    if st.button("🔄 تحديث", width="stretch", key="btn_ref"):
+        st.session_state.economic_events = get_fmp_economic_calendar()
+        st.cache_data.clear()
+        st.toast("✅ تم التحديث")
+with br[1]:
+    if st.button(f"🎯 أعثر على {MAX_STRONG_TRADES} صفقات قوية", width="stretch", key="btn_strong",
+                 disabled=not selected_pairs):
+        with st.spinner(f"🔍 جاري البحث عن أفضل {MAX_STRONG_TRADES} صفقات..."):
+            if st.session_state.economic_events is None:
+                st.session_state.economic_events = get_fmp_economic_calendar()
+            st.session_state.strong_trade_result = find_strongest_trades(
+                selected_pairs, max_trades=MAX_STRONG_TRADES)
+            save_strong_trades(st.session_state.strong_trade_result)
+        st.rerun()
 
 
 # ═══════════════════════════════════════════════
