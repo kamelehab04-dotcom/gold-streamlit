@@ -3179,6 +3179,10 @@ def find_strongest_trades(selected_pairs, max_trades=MAX_STRONG_TRADES):
             continue
         if result["signal"] == "WAIT" or result["levels"] is None:
             continue
+        sized = size_levels(sym, result["signal"], result["levels"])
+        if not sized: continue
+        entry = sized[0] or entry
+        result["levels"] = sized[1]
         # السعر الحالي تجاوز الوقف: الصفقة لم تعد صالحة
         sign = 1 if result["signal"] == "BUY" else -1
         if (price - result["levels"]["stop_loss"]) * sign <= 0:
@@ -3226,6 +3230,31 @@ def closed_bars(data, hours=4):
     last = data.index[-1]
     now = pd.Timestamp.now(tz=last.tz) if last.tz else pd.Timestamp.now("UTC").tz_localize(None)
     return data.iloc[:-1] if last + pd.Timedelta(hours=hours) > now else data
+
+
+SIZES = {"صغيرة (15 دقيقة)": ("30d", "15m", 0.25),
+         "متوسطة (ساعة)": ("3mo", "1h", 1),
+         "كبيرة (4 ساعات)": None}
+
+
+def size_levels(symbol, direction, base, entry=None):
+    """يحسب الوقف والأهداف على الفريم المختار. يرجّع (الدخول، المستويات) أو None."""
+    size = SIZES[st.session_state.get("target_size", "متوسطة (ساعة)")]
+    if size is None:
+        return base.get("entry"), base
+    data = get_historical_data(symbol, size[0], size[1])
+    if data is None: return None
+    bars = closed_bars(data, size[2])
+    if entry is None: entry = float(bars["close"].iloc[-1])
+    atr = float((bars["high"] - bars["low"]).iloc[-14:].mean())
+    sl, name = swing_stop(bars, direction, entry, atr)
+    if sl is None: return None
+    d, risk = 1 if direction == "BUY" else -1, abs(entry - sl)
+    lv = dict(base, entry=entry, stop_loss=sl, risk=risk,
+              sources={"sl": name, "tp1": "1R", "tp2": "1.5R", "tp3": "2R"})
+    for i, r in enumerate((1.0, 1.5, 2.0), 1):
+        lv[f"target{i}"], lv[f"risk_reward_{i}"] = entry + d * r * risk, r
+    return entry, lv
 
 
 def find_pending_orders(selected_pairs):
@@ -3282,6 +3311,8 @@ def find_pending_orders(selected_pairs):
 
             for kind, entry, src in orders:
                 lv = calculate_ict_sl_tp(df, d, entry, profile_for(pair))
+                sized = size_levels(sym, d, lv, entry) if lv else None
+                lv = sized[1] if sized else None
                 if not lv or not validate_levels(d, lv, None)[0]: continue
                 rows.append({
                     "الزوج": pair, "الأمر": kind,
@@ -3589,23 +3620,55 @@ def add_signal(items, pair, d, entry, sl, tps, grade, market):
                   "hits": 0, "time": pd.Timestamp.now("UTC").isoformat()})
 
 
+def _utc(df):
+    i = df.index
+    return df.set_axis(i.tz_convert("UTC") if i.tz else i.tz_localize("UTC"))[["high", "low"]]
+
+
+def tracking_bars(symbol, price):
+    """15م للقديم + دقيقة للحديث (حتى لا تضيع أول دقائق) + السعر الحالي."""
+    frames = [get_historical_data(symbol, p, tf) for p, tf in (("30d", "15m"), ("5d", "1m"))]
+    frames = [_utc(f) for f in frames if f is not None]
+    if len(frames) == 2:
+        frames[0] = frames[0][frames[0].index < frames[1].index[0]]
+    if price is not None:
+        frames.append(pd.DataFrame({"high": [price], "low": [price]},
+                                   index=[pd.Timestamp.now("UTC")]))
+    return pd.concat(frames) if frames else None
+
+
+def apply_update(x, bars):
+    status, hits = track_signal(x, bars)
+    old = x.get("hits", 0)
+    if old > hits:                    # هدف تحقق لا يُلغى
+        hits = old
+        if status == "خسارة": status = "أُغلقت"
+        elif status in LIVE: status = "مفتوحة"
+    if hits >= len(targets(x)): status = "ربح"
+    x["status"], x["hits"] = status, hits
+
+
 def update_open_signals(items):
     for x in items:
         if x["status"] in LIVE:
-            bars = get_historical_data(PAIRS[x["pair"]], "30d", "15m")
+            sym = PAIRS[x["pair"]]
+            price, _ = get_spot_price(sym)
+            bars = tracking_bars(sym, price)
             if bars is not None:
-                x["status"], x["hits"] = track_signal(x, bars)
+                x["last"] = price
+                apply_update(x, bars)
 
 
 def save_strong_trades(res):
     items = load_signals()
     for t in (res or {}).get("trades", []):
+        if not is_market_open(t["pair"])[0]: continue     # لا تسجيل والسوق مقفول
         r = t["result"]
         lv = r["levels"]
         add_signal(items, t["pair"], 1 if r["signal"] == "BUY" else -1,
                    float(t["price"]), float(lv["stop_loss"]),
                    [float(lv[f"target{i}"]) for i in (1, 2, 3)],
-                   "✅" if t["gate_ok"] else "⚠️", True)
+                   "قوية ✅" if t["gate_ok"] else "للمراقبة ⚠️", True)
     save_signals(items)
 
 
@@ -3613,6 +3676,7 @@ def refresh_signals(pairs):
     items = load_signals()
     update_open_signals(items)
     for pair in pairs:
+        if not is_market_open(pair)[0]: continue
         data = get_historical_data(PAIRS[pair], "6mo", "4h")
         t = ranked_evaluation(closed_bars(data)) if data is not None else None
         if not t: continue
@@ -3636,12 +3700,14 @@ def signal_card(x):
         f'<div class="sig-box{" hit" if ok else ""}"><small>{k}{" ✓" if ok else ""}</small>'
         f'<b>{fmt_price(v, pair)}</b></div>' for k, v, ok in cells)
     when = pd.Timestamp(x["time"]).tz_convert("Africa/Cairo").strftime("%d/%m %H:%M")
+    now_price = (f'آخر سعر {fmt_price(x["last"], pair)}'
+                 if x.get("last") and status in LIVE else "")
     st.markdown(
         f'<div class="sig"><div class="sig-row"><b><span class="tag" style="color:{side}">'
         f'{"شراء" if buy else "بيع"}</span> {pair}</b>'
         f'<span class="tag" style="color:{color}">{label}</span></div>'
         f'<div class="sig-grid">{boxes}</div><div class="sig-row sig-foot">'
-        f'<span>فُتحت {when}</span><span>تقييم {x["grade"]}</span></div></div>',
+        f'<span>فُتحت {when}</span><span>{now_price}</span><span>تقييم {x["grade"]}</span></div></div>',
         unsafe_allow_html=True)
 
 
@@ -3988,6 +4054,7 @@ with st.container(horizontal=True, vertical_alignment="center",
                 unsafe_allow_html=True, width="content")
     gear = st.popover("⚙️", help="الإعدادات")
 with gear:
+    st.radio("حجم الأهداف والوقف", list(SIZES), index=1, key="target_size")
     st.markdown("**مفاتيح المصادر**")
     st.caption("أدخل مفاتيح API لجلب البيانات من مصادر إضافية. "
                "يتم الحفظ في الجلسة الحالية فقط (Session).")
@@ -4050,11 +4117,12 @@ else:
     selected_pairs = list(PAIRS)
 st.caption(f"عدد الأزواج المختارة: {len(selected_pairs)}")
 # مسح النتائج القديمة عند تغيير الاختيار
-if st.session_state.get("_last_selection") != selected_pairs:
+_sel = (selected_pairs, st.session_state.get("target_size"))
+if st.session_state.get("_last_selection") != _sel:
     st.session_state.strong_trade_result = None
     st.session_state.pending_orders = None
     st.session_state.setups = None
-    st.session_state["_last_selection"] = selected_pairs
+    st.session_state["_last_selection"] = _sel
 br = st.columns([1, 1])
 with br[0]:
     if st.button("🔄 تحديث", width="stretch", key="btn_ref"):
